@@ -23,3 +23,6 @@ Thumbs.db
 
 # WorkBuddy 本地项目数据
 .workbuddy/
+
+# 服务端导出包（含明文凭据，禁止提交）
+server_export/
