@@ -328,51 +328,105 @@ def optimal_assignment(sim):
     return perm, float(score), float(np.mean(margins)) if margins else 0.0
 
 
+def _rgb_gray(img):
+    """RGB 转灰度（纯 NumPy，避免依赖 OpenCV）。"""
+    return (0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]).astype(np.float32)
+
+
+def _dilate_mask(mask, k: int):
+    """二值掩膜方形膨胀（纯 NumPy 平移叠加）。"""
+    r = k // 2
+    if r <= 0 or k <= 1:
+        return mask
+    pad = np.pad(mask, ((r, r), (r, r)))
+    h, w = mask.shape
+    out = np.zeros_like(mask, dtype=bool)
+    for dy in range(k):
+        for dx in range(k):
+            out |= pad[dy:dy + h, dx:dx + w]
+    return out
+
+
+def _connected_components(mask):
+    """四连通域标记（纯 Python BFS），返回 [(x, y, w, h, area), ...]。"""
+    from collections import deque
+    h, w = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    ys, xs = np.where(mask)
+    out = []
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        q = deque([(y0, x0)])
+        seen[y0, x0] = True
+        minx = maxx = x0
+        miny = maxy = y0
+        area = 0
+        while q:
+            y, x = q.popleft()
+            area += 1
+            if x < minx:
+                minx = x
+            elif x > maxx:
+                maxx = x
+            if y < miny:
+                miny = y
+            elif y > maxy:
+                maxy = y
+            if y > 0 and mask[y - 1, x] and not seen[y - 1, x]:
+                seen[y - 1, x] = True
+                q.append((y - 1, x))
+            if y + 1 < h and mask[y + 1, x] and not seen[y + 1, x]:
+                seen[y + 1, x] = True
+                q.append((y + 1, x))
+            if x > 0 and mask[y, x - 1] and not seen[y, x - 1]:
+                seen[y, x - 1] = True
+                q.append((y, x - 1))
+            if x + 1 < w and mask[y, x + 1] and not seen[y, x + 1]:
+                seen[y, x + 1] = True
+                q.append((y, x + 1))
+        out.append((minx, miny, maxx - minx + 1, maxy - miny + 1, area))
+    return out
+
+
 def _segment_blobs(img, th: int, k: int, min_area: int):
     """按暗色笔画阈值 + 膨胀求连通域，返回 [(x, y, w, h), ...]（去膨胀偏移后的紧致框）。"""
-    import cv2
-    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if img.shape[2] == 3 else img[:, :, 0]
-    m = (g < th).astype(np.uint8) * 255
-    m = cv2.dilate(m, np.ones((k, k), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    g = _rgb_gray(img) if img.ndim == 3 else img[:, :, 0]
+    m = _dilate_mask(g < th, k)
+    off = k // 2
     out = []
-    for i in range(1, n):
-        x, y, w, h, a = (int(v) for v in stats[i])
+    for x, y, w, h, a in _connected_components(m):
         if a >= min_area:
-            out.append((x + k // 2, y + k // 2, max(1, w - k), max(1, h - k)))
+            out.append((x + off, y + off, max(1, w - k), max(1, h - k)))
     return out
 
 
 def _tight_dark_mask(img, box, th: int):
-    import cv2
     x, y, w, h = box
-    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-    reg = (g[y:y + h, x:x + w] < th).astype(np.uint8) * 255
-    ys, xs = np.where(reg > 0)
+    g = _rgb_gray(img) if img.ndim == 3 else img[:, :, 0]
+    reg = g[y:y + h, x:x + w] < th
+    ys, xs = np.where(reg)
     if len(xs) == 0:
         return None
-    return reg[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    return (reg[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8) * 255)
 
 
 def _shape_similarity(tmask, cmask) -> float:
-    """目标图标与候选图标的形状相似度：对候选做多角度旋转后缩放到目标尺寸，取 Dice 最大值。"""
-    import cv2
-    best = 0.0
+    """目标图标与候选图标的形状相似度：对候选做多角度旋转后缩放到目标尺寸，取 Dice 最大值（纯 PIL + NumPy）。"""
+    from PIL import Image as _PILImage
     tt = (tmask > 0).astype(np.float32)
     target_h, target_w = tmask.shape[:2]
+    base = _PILImage.fromarray((cmask > 0).astype(np.uint8) * 255)
+    best = 0.0
     for ang in range(-30, 31, 6):
-        h, w = cmask.shape[:2]
-        M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
-        cos, sin = abs(M[0, 0]), abs(M[0, 1])
-        nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
-        M[0, 2] += nw / 2 - w / 2
-        M[1, 2] += nh / 2 - h / 2
-        r = cv2.warpAffine(cmask, M, (max(1, nw), max(1, nh)), borderValue=0)
-        ys, xs = np.where(r > 0)
+        rot = base.rotate(ang, resample=_PILImage.BILINEAR, expand=True, fillcolor=0)
+        arr = np.asarray(rot) > 64
+        ys, xs = np.where(arr)
         if len(xs) == 0:
             continue
-        r = r[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-        rr = cv2.resize(r, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        crop = arr[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        rr_img = _PILImage.fromarray(crop.astype(np.uint8) * 255).resize((target_w, target_h), _PILImage.BILINEAR)
+        rr = np.asarray(rr_img).astype(np.float32) / 255.0
         inter = float((rr * tt).sum())
         score = 2 * inter / (float(rr.sum()) + float(tt.sum()) + 1e-6)
         if score > best:
@@ -383,7 +437,6 @@ def _shape_similarity(tmask, cmask) -> float:
 def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
                              min_score: float = 0.62) -> dict | None:
     """2408 图标点选：精灵图切出 N 个目标图标，在背景中按形状相似度找对应图标并给点击坐标。"""
-    import cv2
     sprite = _load_image(sprite_bytes)
     bg = _load_image(bg_bytes)
     ins = dyn.get("ins_elem_cfg") or []
@@ -434,17 +487,27 @@ def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
 
 
 def _warm_glyph_boxes(img):
-    """HSV 提取暖色（黄/橙）文字掩膜并用形态学合并同一字的笔画，返回候选框与合并后掩膜。"""
-    import cv2
-    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
-    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    mask = ((h > 8) & (h < 40) & (s > 55) & (v > 140)).astype(np.uint8) * 255
-    m = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+    """纯 NumPy 实现 RGB→HSV，提取暖色（黄/橙）文字掩膜并用形态学合并同一字的笔画。"""
+    f = img.astype(np.float32)
+    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+    mx = f.max(axis=2)
+    mn = f.min(axis=2)
+    diff = mx - mn
+    sat = np.where(mx > 0, diff / np.maximum(mx, 1e-6), 0.0)
+    hue = np.zeros_like(mx)
+    nz = diff > 1e-6
+    mr = (mx == r) & nz
+    hue[mr] = ((g - b)[mr] / diff[mr]) % 6
+    mg = (mx == g) & nz & ~mr
+    hue[mg] = ((b - r)[mg] / diff[mg]) + 2
+    mb = (mx == b) & nz & ~mr & ~mg
+    hue[mb] = ((r - g)[mb] / diff[mb]) + 4
+    hue = hue * (179.0 / 6.0)  # 对齐 OpenCV H∈[0,179]
+    mask = (hue > 8) & (hue < 40) & (sat * 255 > 55) & (mx > 140)
+    m = _dilate_mask(mask, 5)
     H, W = img.shape[:2]
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
     boxes = []
-    for i in range(1, n):
-        x, y, w, hh, a = (int(t) for t in stats[i])
+    for x, y, w, hh, a in _connected_components(m):
         if a < 0.004 * W * H:
             continue
         if not (0.055 * W <= w <= 0.30 * W and 0.055 * H <= hh <= 0.30 * H):
@@ -452,32 +515,31 @@ def _warm_glyph_boxes(img):
         if not (0.45 <= w / max(1, hh) <= 2.4):
             continue
         boxes.append((max(0, x - 2), max(0, y - 2), min(W - x + 2, w + 4), min(H - y + 2, hh + 4)))
-    return mask, boxes
+    return (mask.astype(np.uint8) * 255), boxes
 
 
 def _ocr_glyph(ocr, img, mask, box) -> list[str]:
-    """对候选字形框做多尺度二值化裁剪并 OCR，返回按出现顺序的识别结果列表。"""
-    import cv2
+    """对候选字形框做多尺度二值化裁剪（白底黑字）并 OCR，返回按出现顺序的识别结果列表。"""
+    from PIL import Image as _PILImage, ImageOps
     x, y, w, h = box
-    sub = mask[y:y + h, x:x + w]
-    out = []
+    sub = mask[y:y + h, x:x + w] > 0
+    base = _PILImage.fromarray(np.where(sub, 0, 255).astype(np.uint8))
     variants = []
     for scale in (1.0, 1.5):
-        img_out = 255 - np.where(sub > 0, 255, 0).astype(np.uint8)
-        if scale != 1.0:
-            img_out = cv2.resize(img_out, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        img_out = cv2.copyMakeBorder(img_out, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
-        ok, buf = cv2.imencode(".png", img_out)
-        if ok:
-            variants.append(buf.tobytes())
+        im = base if scale == 1.0 else base.resize((max(1, int(w * scale)), max(1, int(h * scale))),
+                                                   _PILImage.BILINEAR)
+        im = ImageOps.expand(im, border=10, fill=255)
+        b = io.BytesIO()
+        im.save(b, format="PNG")
+        variants.append(b.getvalue())
     # 彩色原图裁剪作为补充票
     try:
-        from PIL import Image as _PILImage
         b = io.BytesIO()
         _PILImage.fromarray(img[y:y + h, x:x + w]).save(b, format="PNG")
         variants.append(b.getvalue())
     except Exception:
         pass
+    out = []
     for data in variants:
         try:
             t = str(ocr.classification(data) or "").strip()
