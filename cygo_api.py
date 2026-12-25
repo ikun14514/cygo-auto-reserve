@@ -843,6 +843,7 @@ class CygoAPI:
         self.ntp_offset_ms = 0
         self.ntp_delay_ms = 0
         self.ntp_info = None
+        self.req_count = 0                  # 本次运行向小程序后端发起的 HTTP 请求总数（用于审计节流效果）
         self.backend_vs_ntp_ms = None
         self._last_ntp_check = 0.0
         self.guard = risk_guard
@@ -1093,6 +1094,7 @@ class CygoAPI:
             headers.update(self._sign_headers(method, path, body_str))
 
         t_req = time.time()
+        self.req_count += 1
         try:
             resp = self.session.request(
                 method, BASE + path, params=query or None, data=body_bytes,

@@ -69,6 +69,11 @@ DEFAULT_CONFIG = {
     "ntp_servers": ["ntp.aliyun.com", "ntp.tencent.com", "time.cloudflare.com", "pool.ntp.org"],
     "ntp_timeout": 1.5,              # 单个 NTP 请求超时（秒）
     "ntp_check_interval": 600.0,     # auto 模式下 NTP 交叉校验间隔（秒）
+    "idle_sync_sec": 600.0,          # 距开抢 >1h 时等待期后台校时基础间隔（秒，±15% 抖动）
+    "wait_sync_sec": 120.0,          # 距开抢 5~60min 时后台校时基础间隔（秒）
+    "near_sync_sec": 30.0,           # 距开抢 <5min 时后台校时基础间隔（秒）
+    "open_time_ttl": 120.0,          # open-time 查询缓存 TTL（秒），避免开抢时间未知时每轮重复请求
+    "detect_max_delay": 15.0,        # 检测模式余量无变化时的指数退避上限（秒）
     "order_timeout": 10.0,
     # ---- 防风控参数（BHYG 412 -> pause 60s -> ConfirmPrompt 思路） ----
     "jitter_ms": 150,                # 请求间隔随机抖动（毫秒）
@@ -447,6 +452,7 @@ class CygoHunter:
         self.captcha_ticket = cfg.get("captcha_ticket") or None
         self._stop = False
         self.session_fail_counts: dict[str, int] = {}
+        self._open_time_cache: dict[str, tuple[int, float]] = {}
 
     def _confirm(self, question: str) -> bool:
         try:
@@ -776,6 +782,38 @@ class CygoHunter:
             logger.warning(f"推送通知失败：{e}")
 
     # ---- 模式循环 ----
+    def _lookup_open_time(self, t: dict) -> int:
+        """带 TTL 缓存地查询场次开抢时间（ms），查询失败或为空返回 0。
+        避免开抢时间尚未公布时，等待期的每一轮循环都重复请求 open-time 接口。"""
+        sid = str(t["id"])
+        ttl = float(self.cfg.get("open_time_ttl", 120.0))
+        hit = self._open_time_cache.get(sid)
+        if hit is not None and time.time() - hit[1] < ttl:
+            return hit[0]
+        open_at = 0
+        try:
+            ot = self.api.open_time(t["id"])
+            open_str = ot.get("openAt")
+            open_at = parse_ms(open_str) if open_str else 0
+        except Exception:
+            open_at = 0
+        self._open_time_cache[sid] = (open_at, time.time())
+        if open_at:
+            t["signup_start_at"] = open_at
+            self._open_time_cache[sid] = (open_at, time.time() + 86400)  # 已知开抢时间后长期有效
+        return open_at
+
+    def _wait_sync_interval(self, remain_sec: float) -> float:
+        """等待期后台校时间隔：离得越远越稀疏（避免无人值守数天持续 30s 一次机械请求），
+        越临近开抢越密集，并叠加 ±15% 随机抖动。"""
+        if remain_sec > 3600:
+            base = float(self.cfg.get("idle_sync_sec", 600.0))
+        elif remain_sec > 300:
+            base = float(self.cfg.get("wait_sync_sec", 120.0))
+        else:
+            base = float(self.cfg.get("near_sync_sec", 30.0))
+        return max(5.0, base * random.uniform(0.85, 1.15))
+
     def _targets_ready_now(self) -> list[tuple[dict, float]]:
         """返回 (目标, 该目标的开抢时间ms) 列表，开抢时间未知时视为立即可抢。"""
         now = self.api.server_now_ms()
@@ -783,14 +821,7 @@ class CygoHunter:
         for t in self.targets:
             open_at = int(t.get("signup_start_at") or self.cfg.get("activity_signup_start_ms") or 0)
             if not open_at:
-                try:
-                    ot = self.api.open_time(t["id"])
-                    open_str = ot.get("openAt")
-                    open_at = parse_ms(open_str) if open_str else 0
-                    if open_at:
-                        t["signup_start_at"] = open_at
-                except Exception:
-                    pass
+                open_at = self._lookup_open_time(t)
             out.append((t, open_at if open_at else now))
         return out
 
@@ -867,8 +898,12 @@ class CygoHunter:
         elif mode == "detect":
             logger.info("【检测模式】启动：检测到可报名或余量大于 0 后进入抢购窗口")
             quota_vers = {}
+            last_rem: dict[str, object] = {}
+            poll_round = 0
+            max_delay = float(self.cfg.get("detect_max_delay", 15.0))
             while time.time() < deadline and self.success_count < int(self.cfg.get("max_success", 1)) and not self._stop:
                 open_list = []
+                changed = False
                 for t in self.targets:
                     q = self.api.quota_poll(t["id"], quota_vers.get(t["id"]))
                     if q.get("code") in (42902, 42903, 42904):
@@ -878,6 +913,9 @@ class CygoHunter:
                     if q.get("code") == 0:
                         quota_vers[t["id"]] = q.get("quotaVer")
                     rem = q.get("remaining") if isinstance(q.get("remaining"), int) else None
+                    if last_rem.get(t["id"], "__init__") != rem:
+                        changed = True
+                        last_rem[t["id"]] = rem
                     logger.info(f"检测 #{t['id']}：余量={rem} canEnroll_cached={t.get('can_enroll')}")
                     if (rem is not None and rem > 0) or t.get("can_enroll") is True:
                         # 进一步确认开放时间
@@ -887,14 +925,34 @@ class CygoHunter:
                     time.sleep(self.risk_guard.jitter_sec(0.2))
                 if open_list:
                     done = self.burst(deadline, open_list)
+                    poll_round = 0
                     if done or self._stop:
                         break
                     logger.info("本轮抢购窗口结束未达成，回到余量检测模式")
-                time.sleep(self.risk_guard.jitter_sec(status_delay))
+                # 余量无变化且距已知开抢时间尚远时，指数退避降低轮询频率（上限 detect_max_delay）
+                known_open = min([int(t.get("signup_start_at") or 0) for t in self.targets
+                                  if int(t.get("signup_start_at") or 0)] or [0])
+                near_open = bool(known_open and self.api.server_now_ms() >= known_open - 60000)
+                if changed or near_open:
+                    poll_round = 0
+                else:
+                    poll_round = min(poll_round + 1, 8)
+                delay = min(max_delay, status_delay * (1.5 ** poll_round)) if poll_round else status_delay
+                time.sleep(self.risk_guard.jitter_sec(delay))
         else:
             # 定时模式（BHYG mode_time 思路：提前 60s 粗等 -> 到点触发窗口 -> 窗口外持续窗口重试直到 deadline）
             logger.info("【定时模式】启动")
-            waited_first = False
+            if not any(int(t.get("signup_start_at") or 0) for t in self.targets):
+                for t, _oa in self._targets_ready_now():  # 预先解析开抢时间（带缓存）用于截止时间校验
+                    if t.get("signup_start_at"):
+                        break
+            known_opens = [int(t.get("signup_start_at") or 0) for t in self.targets if int(t.get("signup_start_at") or 0)]
+            if known_opens and min(known_opens) > int(deadline * 1000) + 5000:
+                need_min = int((min(known_opens) - time.time() * 1000) / 60000) + 3
+                logger.warning(f"开抢时间 {fmt_cn(min(known_opens))} 晚于 max_minutes={self.cfg.get('max_minutes')} 的截止时间"
+                               f"（{fmt_cn(int(deadline * 1000))}），任务会在开抢前结束；"
+                               f"无人值守请把 max_minutes 调到 ≥ {need_min} 分钟")
+            final_synced = False
             while time.time() < deadline and self.success_count < int(self.cfg.get("max_success", 1)) and not self._stop:
                 now_ms = self.api.server_now_ms()
                 upcoming = [(t, oa) for t, oa in self._targets_ready_now() if oa > 0]
@@ -905,13 +963,21 @@ class CygoHunter:
                 next_open = min(oa for _, oa in upcoming)
                 diff_ms = next_open - now_ms - int(self.cfg.get("lead_ms", 0))
                 if diff_ms > 60000:
-                    logger.info(f"距离开抢还有 {diff_ms / 1000:.0f} 秒（每 30s 重新校时，time_sync="
-                                f"{self.cfg.get('time_sync', 'auto')}）")
-                    time.sleep(min(30.0, diff_ms / 1000.0 - 30))
+                    # 等待期按剩余时间分级校时（远→稀疏、近→密集）+ 随机抖动，避免数天固定 30s 机械请求后端
+                    final_synced = False
+                    remain = diff_ms / 1000.0
+                    chunk = max(1.0, min(self._wait_sync_interval(remain), remain - 60.0))
+                    logger.info(f"距离开抢还有 {remain:.0f} 秒（下次校时约 {chunk:.0f}s 后，"
+                                f"time_sync={self.cfg.get('time_sync', 'auto')}）")
+                    time.sleep(chunk)
                     self.api.sync_clock()
                     continue
                 if diff_ms > 5000:
-                    logger.info(f"进入开抢前最后 {diff_ms / 1000:.1f}s，每秒对齐")
+                    if not final_synced:
+                        # 进入最后 60s 做一次最终校时，之后按本机时钟按毫秒对齐到点
+                        self.api.sync_clock()
+                        final_synced = True
+                        logger.info("进入开抢前最后 60s，完成最终校时，按本地时钟对齐到点")
                     time.sleep(min(1.0, diff_ms / 1000.0))
                     continue
                 if diff_ms > 0:
@@ -926,6 +992,9 @@ class CygoHunter:
                 logger.info("本轮窗口未达成，短暂停顿后继续下一轮窗口（按 order_delay 限速）")
                 time.sleep(self.risk_guard.jitter_sec(min(status_delay, 2.0)))
 
+        req_total = getattr(self.api, "req_count", None)
+        if isinstance(req_total, int):
+            logger.info(f"本次共向小程序后端发起 {req_total} 次 HTTP 请求")
         logger.info(f"任务结束。成功次数：{self.success_count} / 目标 {self.cfg.get('max_success')}")
 
 

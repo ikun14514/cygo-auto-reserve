@@ -614,6 +614,50 @@ def test_ntp_sync():
     print("[PASS] test_ntp_sync")
 
 
+def test_request_pacing():
+    """无人值守等待期的后端请求节流：open-time 缓存 + 分级校时间隔。"""
+    cfg = dict(m.DEFAULT_CONFIG)
+
+    class OTAPI(MockAPI):
+        def __init__(self, answer):
+            super().__init__()
+            self.calls = 0
+            self.answer = answer
+
+        def open_time(self, sid):
+            self.calls += 1
+            return self.answer
+
+    # 1. 已知开抢时间：只查一次 open-time，之后长期缓存
+    h = m.CygoHunter(dict(cfg), dry_run=True)
+    api = OTAPI({"openAt": "2026-12-27 19:00:00"})
+    h.api = api
+    h.targets = [{"id": "221"}]
+    for _ in range(8):
+        res = h._targets_ready_now()
+    assert api.calls == 1 and res[0][0]["signup_start_at"] > 0, (api.calls, res)
+
+    # 2. 开抢时间未公布（openAt 为空）：TTL 内不重复请求，过期后重查
+    h2 = m.CygoHunter({**cfg, "open_time_ttl": 0.05}, dry_run=True)
+    api2 = OTAPI({})
+    h2.api = api2
+    h2.targets = [{"id": "224"}]
+    for _ in range(5):
+        h2._targets_ready_now()
+    assert api2.calls == 1, api2.calls
+    time.sleep(0.06)
+    h2._targets_ready_now()
+    assert api2.calls == 2, api2.calls
+
+    # 3. 分级校时间隔（远 600s / 中 120s / 近 30s，±15% 抖动）
+    for remain, lo, hi in ((7200, 510, 690), (1200, 102, 138), (120, 25.5, 34.5)):
+        vals = [h._wait_sync_interval(remain) for _ in range(40)]
+        assert all(lo <= v <= hi for v in vals), (remain, min(vals), max(vals))
+    # 修复前数天等待：30s 固定周期 × (1 次 /time + 2 场次 open-time) ≈ 360 次/小时；
+    # 修复后 2 天等待（>1h 档 600s、单次 open-time 缓存）约 300 次 / 2 天。
+    print("[PASS] test_request_pacing")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_wizard_and_loop()
@@ -621,4 +665,5 @@ if __name__ == "__main__":
     test_login_layer()
     test_captcha_solver()
     test_ntp_sync()
+    test_request_pacing()
     print("ALL TESTS PASSED")

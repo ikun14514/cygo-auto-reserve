@@ -88,6 +88,9 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `ntp_servers` | 阿里/腾讯/Cloudflare/pool | NTP 服务器列表，支持 `host` 或 `host:port` |
 | `ntp_timeout` | `1.5` | 单个 NTP 查询超时（秒） |
 | `ntp_check_interval` | `600` | `auto` 模式下 NTP 交叉校验间隔（秒） |
+| `idle_sync_sec` / `wait_sync_sec` / `near_sync_sec` | `600` / `120` / `30` | 等待期后台校时基础间隔（秒，±15% 抖动）：距开抢 >1h / 5–60min / <5min 三档 |
+| `open_time_ttl` | `120` | `open-time` 查询结果缓存秒数（开抢时间未公布时不每轮重复请求） |
+| `detect_max_delay` | `15` | 检测模式余量无变化时指数退避上限（秒） |
 | `jitter_ms` | `150` | 请求间隔随机抖动上限（毫秒） |
 | `risk_action` | `ask` | 触发风控后的策略：`ask` / `pause` / `stop` |
 | `risk_pause_sec` / `risk_pause_max_sec` | `60` / `300` | 风控冷却基础时长与指数退避上限（秒） |
@@ -133,12 +136,28 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 
 ## 校时机制（后端 `/time` 与 NTP）
 
-- **默认 `time_sync=auto`**：`基准 = 小程序后端 GET /api/open/v1/time`。进入开抢前等待后，**每 30s 拉的是小程序后端 `/time`**（不是 NTP）；所有携带 `serverTime` 的接口响应也会顺带更新。NTP 仅在启动时、之后每 10 分钟做一次交叉校验；若后端 `/time` 不可用则自动改用 NTP。
-- **`time_sync=ntp`**：30s 刷新优先走公共 NTP（`ntp.aliyun.com`、`ntp.tencent.com`、`time.cloudflare.com`、`pool.ntp.org`，纯标准库 UDP/123，4 时间戳法：`offset=((t1-t0)+(t2-t3))/2`），失败回退后端。
+- **默认 `time_sync=auto`**：`基准 = 小程序后端 GET /api/open/v1/time`。等待开抢期间不再固定每 30s 请求，而是按剩余时间分级 + ±15% 抖动：>1h 每约 600s、5–60min 每约 120s、<5min 每约 30s，进入最后 60s 做一次最终校时后按本地时钟对齐到点；所有携带 `serverTime` 的业务响应也会顺带更新偏差（因此实际漂移远小于间隔）。NTP 仅在启动时、之后每 10 分钟做交叉校验；若后端 `/time` 不可用则自动改用 NTP。
+- **`time_sync=ntp`**：按同样分级节奏优先走公共 NTP（`ntp.aliyun.com`、`ntp.tencent.com`、`time.cloudflare.com`、`pool.ntp.org`，纯标准库 UDP/123，4 时间戳法：`offset=((t1-t0)+(t2-t3))/2`），不产生任何后端请求；失败回退后端。
 - **`time_sync=backend`**：仅使用后端 `/time`。
 - 后端校时已从「响应到达时刻」改为 **HTTP RTT 中点**估算（`serverTime - (t_req+t_resp)/2`），抵消约一半往返延迟误差。
 - 为什么 `auto` 以后端为准：`X-Ts` 签名由后端按自己的时钟校验（偏差过大报 `40103`），场次 `signupStart` 也是后端时钟的 epoch，因此开抢与签名都必须对齐后端；NTP 用于交叉校验/兜底。
 - 本机实测：NTP 4 源成功（中位偏差 +353ms，最小 RTT 26.7ms）；同期经本地 HTTP 代理访问后端 `/time` 得 +668ms（RTT 1019ms），两者相差约 315ms，提示代理路径会放大后端校时误差——服务器直连时 RTT 更小、偏差会更接近。
+
+### 无人值守请求节流（降低风控暴露）
+
+后端会按账号/设备/IP 统计请求频率（实测已见 `42902/42903/42904/50301` 与 HTTP `412`），无人值守运行数天时需控制请求量与规律性：
+
+| 场景 | 调整前 | 调整后 |
+|---|---|---|
+| 定时模式等待（2 天，2 个场次） | 每 30s 固定 1 次 `/time`（~2,900 次/天）+ 开抢时间未知时每轮每场次 1 次 `open-time`（最多 ~5,800 次/天） | `/time` 按分级间隔 + 抖动约 330 次/2 天；`open-time` 带 `open_time_ttl` 缓存（已知后长期缓存） |
+| 检测模式轮询（2 场次，`status_delay=3`） | 每轮 ~3.4s → 约 2,100 次/小时 | 余量无变化时指数退避至 15s 上限 → 稳态约 470 次/小时；余量变化或临近开抢（60s 内）立即恢复 3s |
+| 抢购窗口提交 | 不变：`order_delay` + 抖动逐次 POST | 不变；这是频率最高、最敏感的接口，无人值守建议用较长 `order_delay`（≥0.8s）、短 `window_sec` 或精确对点提交 |
+
+其他要点：
+
+- 任务结束会输出「本次共向小程序后端发起 N 次 HTTP 请求」，便于评估节流效果。
+- 定时模式启动时会校验 `max_minutes`：若开抢时间晚于截止时间会告警并给出建议值（例如 2 天后开抢需 ≥ 约 2900 分钟），否则任务会在开抢前结束。
+- 仍建议：`risk_action=pause` 无人值守自动退避、`captcha_mode=auto` 避免 40913 阻塞、避免多开并行。
 
 ## 逆向结论摘要
 
