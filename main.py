@@ -1142,9 +1142,34 @@ def tools_menu(api: CygoAPI):
                 logger.success("已恢复初始设置")
 
 
+# CYGO 字符艺术（block 字体，内嵌静态字模，免依赖；风格对齐 BHYG_Legacy 横幅）
+_CYGO_ART = [
+    "  _|_|_|  _|      _|    _|_|_|    _|_|    ",
+    "_|          _|  _|    _|        _|    _|  ",
+    "_|            _|      _|  _|_|  _|    _|  ",
+    "_|            _|      _|    _|  _|    _|  ",
+    "  _|_|_|      _|        _|_|_|    _|_|    ",
+]
+# 纵向渐变色（青 → 蓝 → 紫），终端不支持颜色时自动回退纯文本
+_CYGO_COLORS = ["\033[38;5;51m", "\033[38;5;45m", "\033[38;5;39m", "\033[38;5;33m", "\033[38;5;63m"]
+
+
+def _supports_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("TERM", "").lower() in ("xterm-256color", "screen-256color"):
+        return True
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
 def print_banner():
+    color = _supports_color()
+    reset = "\033[0m" if color else ""
     print("=" * 68)
-    print("  预约自动抢购 TUI（参考 BHYG_Legacy noneprompt TUI / 防风控策略）")
+    for i, line in enumerate(_CYGO_ART):
+        pad = " " * max(0, (68 - len(line)) // 2)
+        c = _CYGO_COLORS[i % len(_CYGO_COLORS)] if color else ""
+        print(f"{c}{pad}{line.rstrip()}{reset}")
     print(f"  目标小程序：{APPID}   网关：{BASE}")
     print("=" * 68)
     logger.warning("提示：")

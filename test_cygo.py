@@ -668,6 +668,33 @@ def test_request_pacing():
     print("[PASS] test_request_pacing")
 
 
+def test_banner_art():
+    import io
+    import os as _os
+    import contextlib
+    import main as m
+    # 静态字模：5 行、宽 42，包含 _| 构成的 CYGO 轮廓
+    assert len(m._CYGO_ART) == 5
+    assert max(len(x) for x in m._CYGO_ART) == 42
+    assert any("_|_|_|" in x for x in m._CYGO_ART)
+    # 无颜色环境下输出纯文本，仍包含横幅元信息
+    buf = io.StringIO()
+    old_nocolor = _os.environ.pop("FORCE_COLOR", None)
+    _os.environ["NO_COLOR"] = "1"
+    try:
+        with contextlib.redirect_stdout(buf):
+            m.print_banner()
+    finally:
+        _os.environ.pop("NO_COLOR", None)
+        if old_nocolor is not None:
+            _os.environ["FORCE_COLOR"] = old_nocolor
+    out = buf.getvalue()
+    assert "_|_|_|" in out and "目标小程序" in out and "\033[" not in out
+    assert "预约自动抢购 TUI" not in out
+    assert m._supports_color() in (True, False)
+    print("[PASS] test_banner_art")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_wizard_and_loop()
@@ -676,4 +703,5 @@ if __name__ == "__main__":
     test_captcha_solver()
     test_ntp_sync()
     test_request_pacing()
+    test_banner_art()
     print("ALL TESTS PASSED")

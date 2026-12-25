@@ -159,6 +159,10 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 - 定时模式启动时会解析开抢时间并**自动延长截止时间**为「开抢 + `max_minutes` + 窗口时长」（日志会打印原截止与延长后的截止），所以即使 `max_minutes=30`、开抢在 2 天后也能正常等待到点抢购，不再需要在开抢前手动调大 `max_minutes`；等待期间若后端才公布开抢时间，下一轮循环同样会重新校准。
 - 仍建议：`risk_action=pause` 无人值守自动退避、`captcha_mode=auto` 避免 40913 阻塞、避免多开并行。
 
+## 启动横幅
+
+启动时在 TUI 顶部输出 **CYGO 字符艺术**（内嵌 block 字体静态字模，免第三方依赖）：5 行、宽 42 列居中于 68 列横幅内，按终端支持情况施加「青 → 蓝 → 紫」纵向 256 色渐变。设置环境变量 `NO_COLOR=1` 可关闭颜色；管道/重定向到文件时自动回退纯文本（`_supports_color()` 判断 TTY 与 `FORCE_COLOR`）。
+
 ## 逆向结论摘要
 
 网关：`https://formal.ciyuango.com.cn`。核心接口与签名算法见 `evidence/`：
