@@ -40,6 +40,7 @@ from cygo_api import (
     parse_cities, parse_dates, filter_sessions, fetch_subscribe_auth,
     save_credential, load_credential, CREDENTIAL_FILE, app_data_dir,
 )
+from captcha_solver import TencentCaptchaSolver, SakuraRelay, solve_via_cdp
 
 ROOT = app_data_dir()
 TASK_FILE = ROOT / "task.json"
@@ -73,8 +74,12 @@ DEFAULT_CONFIG = {
     "sold_out_threshold": 12,        # 连续无货次数阈值
     "slowdown_sec": 5.0,             # 触发后的强制慢速冷却（秒）
     "queue_poll_delay": 3.0,
-    "captcha_mode": "manual",        # manual（人工输入 ticket）/ ticket（预填）/ pause_exit（停止转人工）
+    "captcha_mode": "auto",          # auto（CapchaBot 式模板匹配）/ cdp（小程序原生弹窗）/ relay（Sakura 扫码）/ manual / ticket / pause_exit
     "captcha_ticket": "",
+    "captcha_auto_retries": 3,
+    "captcha_min_confidence": 0.55,
+    "captcha_relay_timeout": 180.0,
+    "captcha_relay_port": 0,
     "subscribe_mode": "skip",        # auto_cdp（小程序弹窗授权）/ skip
     "push_webhook": "",
 }
@@ -387,14 +392,25 @@ def wizard_loop_params(cfg: dict):
         cfg["sold_out_threshold"] = ask_int("连续多少次未抢到触发强制降速", cfg.get("sold_out_threshold", 12), 1)
         cfg["slowdown_sec"] = ask_float("触发降速后休眠秒数（BHYG 思路为 5s）", cfg.get("slowdown_sec", 5.0), 1.0)
 
-    cap = PB.list_prompt("人机验证（40913 腾讯滑块）处理方式", [
-        Choice("manual - 暂停并在终端提示输入 ticket（不自动绕过）", data="manual"),
+    cap_choices = [
+        Choice("auto - 自动识别缺口并提交（CapchaBot 模板匹配思路，失败自动转人工）", data="auto"),
+        Choice("cdp - 唤起小程序原生验证码弹窗，本人滑动后自动回传 ticket", data="cdp"),
+        Choice("relay - Sakura 式扫码/链接协同，手机完成后回传 ticket", data="relay"),
+        Choice("manual - 暂停并在终端提示输入 ticket", data="manual"),
         Choice("ticket - 使用预填的 captcha_ticket", data="ticket"),
         Choice("pause_exit - 触发即停止任务，到小程序手动操作", data="pause_exit"),
-    ], default_select=["manual", "ticket", "pause_exit"].index(cfg.get("captcha_mode", "manual")))
+    ]
+    cap_keys = [c.data for c in cap_choices]
+    cap = PB.list_prompt("人机验证（40913 腾讯滑块）处理方式", cap_choices,
+                         default_select=max(0, cap_keys.index(cfg.get("captcha_mode", "auto"))))
     cfg["captcha_mode"] = cap
     if cap == "ticket":
         cfg["captcha_ticket"] = PB.input_prompt("预填的 captcha_ticket", cfg.get("captcha_ticket", ""))
+    elif cap == "auto":
+        cfg["captcha_auto_retries"] = ask_int("自动识别失败时的刷新重试次数", cfg.get("captcha_auto_retries", 3), 1)
+        cfg["captcha_min_confidence"] = ask_float("缺口识别最低置信度（低于此值不提交）", cfg.get("captcha_min_confidence", 0.55), 0.2)
+    elif cap == "relay":
+        cfg["captcha_relay_timeout"] = ask_float("扫码协同等待超时（秒）", cfg.get("captcha_relay_timeout", 180.0), 10.0)
 
     sub = PB.list_prompt("订阅消息授权（precheck 显示 needSubscribe=true 时服务端可能要求 subscribeAuth）", [
         Choice("skip - 不附带 subscribeAuth（默认）", data="skip"),
@@ -547,17 +563,62 @@ class CygoHunter:
         return "timeout"
 
     def handle_captcha(self) -> str:
-        """返回新的 captchaToken 或 None（取消/停止）。"""
+        """返回新的 captchaToken（ticket）或 None（取消/停止）。"""
         cap = self.api.captcha_info()
-        cid = cap.get("captchaId") or "未知"
-        logger.warning(f"触发腾讯人机验证（captchaId={cid}, mode={cap.get('mode')}, riskLevel={cap.get('riskLevel')}）。"
-                       f"请在小程序弹窗内完成滑块验证，或将 ticket 填入此处。")
-        if self.cfg.get("captcha_mode") == "ticket" and self.captcha_ticket:
+        cid = str(cap.get("captchaId") or "")
+        mode = self.cfg.get("captcha_mode", "auto")
+        logger.warning(f"触发腾讯人机验证（captchaId={cid or '未知'}, mode={cap.get('mode')}, "
+                       f"riskLevel={cap.get('riskLevel')}），当前策略={mode}。")
+        if mode == "ticket" and self.captcha_ticket:
             return self.captcha_ticket
-        if self.cfg.get("captcha_mode") == "pause_exit":
+        if mode == "pause_exit":
             self._stop = True
             return None
-        return self._ask_ticket(str(cid))
+
+        if mode == "auto" and cid:
+            def on_unsupported(d, dyn):
+                logger.warning(f"验证码类型非滑块（subcapclass={d.get('subcapclass')}，"
+                               f"提示={dyn.get('instruction')}），自动模板匹配不适用，转人工协同")
+
+            solver = TencentCaptchaSolver(
+                cid, logger=logger,
+                min_confidence=float(self.cfg.get("captcha_min_confidence", 0.55)),
+            )
+            ticket = solver.solve(
+                max_rounds=int(self.cfg.get("captcha_auto_retries", 3)),
+                on_unsupported=on_unsupported,
+            )
+            if ticket:
+                return ticket
+            logger.warning("自动识别未通过，尝试唤起小程序原生验证码弹窗（本人手动滑动）")
+            return self._try_cdp_captcha(cid)
+
+        if mode == "cdp":
+            return self._try_cdp_captcha(cid)
+
+        if mode == "relay" and cid:
+            relay = SakuraRelay(cid, logger=logger,
+                                timeout=float(self.cfg.get("captcha_relay_timeout", 180.0)),
+                                port=int(self.cfg.get("captcha_relay_port", 0))).start()
+            qr = relay.qr_terminal()
+            logger.warning(f"请用 Sakura 客户端扫码，或打开 {relay.url} 完成滑块；ID={relay.req_id}")
+            if qr:
+                print(qr)
+            ticket = relay.wait()
+            if ticket:
+                logger.success("扫码协同已收到 ticket")
+                return ticket
+            logger.warning("扫码协同超时，可在终端手动输入 ticket")
+            return self._ask_ticket(cid)
+
+        return self._ask_ticket(cid)
+
+    def _try_cdp_captcha(self, cid: str) -> str | None:
+        cdp_url = normalize_cdp_url(self.cfg.get("cdp_url") or DEFAULT_CDP)
+        ticket = solve_via_cdp(cdp_url, logger=logger)
+        if ticket:
+            return ticket
+        return self._ask_ticket(cid)
 
     def try_reserve(self, t: dict, request_id: str, deadline: float, can_ask_captcha: bool = True) -> str:
         """
@@ -988,7 +1049,7 @@ def print_banner():
     logger.warning("提示：")
     logger.warning("1. 本工具仅供本人账号自动化预约使用，请遵守活动规则与平台协议。")
     logger.warning("2. status_delay 直接影响风控概率，小程序原生轮询间隔为 3s，切勿盲目调小。")
-    logger.warning("3. 触发人机验证（40913）需本人完成验证，程序不会绕过腾讯滑块。")
+    logger.warning("3. 人机验证（40913）：auto 模式基于 CapchaBot 模板匹配自动识别缺口，失败自动转 cdp/扫码/手输；点选等非常规验证码由本人完成。")
     logger.warning("4. 登录支持：微信一键登录（CDP wx.login 静默）/ 短信验证码登录（脱离开发者工具）/ 本地凭据；服务端未提供扫码登录端点。")
 
 

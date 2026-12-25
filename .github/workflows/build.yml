@@ -67,7 +67,8 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --console `
             --name cygo-reserve `
             --collect-all noneprompt --collect-all prompt_toolkit `
-            --hidden-import websocket `
+            --hidden-import websocket --hidden-import numpy `
+            --hidden-import PIL.Image --hidden-import qrcode `
             main.py
           Copy-Item "${{ matrix.bin }}" "${{ matrix.artifact }}"
       - name: Build binary (Linux/macOS)
@@ -77,7 +78,8 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --console \
             --name cygo-reserve \
             --collect-all noneprompt --collect-all prompt_toolkit \
-            --hidden-import websocket \
+            --hidden-import websocket --hidden-import numpy \
+            --hidden-import PIL.Image --hidden-import qrcode \
             main.py
           cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
           chmod +x "${{ matrix.artifact }}"

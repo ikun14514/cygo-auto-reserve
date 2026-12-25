@@ -14,7 +14,7 @@
 - **防风控**：`status_delay`、`co_delay`、`order_delay`、`time_offset`、`jitter_ms` 可调；触发 HTTP 412/429 或 `42902/42903/42904/50301` 时按 `ask`（冷却 60s + 人工确认恢复）/ `pause`（指数退避）/ `stop`（熔断）处理；`40909` 强制熔断；连续无货达阈值自动降速冷却。
 - **多种登录方式**：微信一键静默登录（`wx.login` + CDP）、短信验证码登录（RSA-OAEP-256 加密手机号，脱离开发者工具）、本地凭据复用、手动凭据。
 - **幂等与对账**：相同 `requestId` 参与签名；`40901/50401/超时` 等不确定结果先查预约列表对账再安全重试，避免重复下单；排队 `queueToken` 自动轮询后幂等续交。
-- **不强破人机验证**：触发 `40913` 时输出 `captchaAppId`，由本人完成腾讯滑块后传入 ticket。
+- **腾讯滑块人机验证（40913）**：参考 [CapchaBot](https://github.com/ffantasy/CapchaBot) 与 [mirai-login-solver-sakura](https://github.com/KasukuSakura/mirai-login-solver-sakura) 实现 `auto`（背景图 + 拼图精灵模板匹配自动识别缺口并提交）、`cdp`（唤起小程序原生验证码弹窗，本人滑动后自动回传 ticket）、`relay`（Sakura 兼容二维码/链接协同，手机完成后回传 ticket）、`manual`/`ticket`/`pause_exit` 六种策略；非滑块类型（如文字点选）自动转人工协同。
 
 ## 快速开始
 
@@ -89,8 +89,31 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `risk_pause_sec` / `risk_pause_max_sec` | `60` / `300` | 风控冷却基础时长与指数退避上限（秒） |
 | `sold_out_threshold` / `slowdown_sec` | `12` / `5.0` | 连续无货阈值与强制降速冷却（秒） |
 | `queue_poll_delay` | `3.0` | 排队状态轮询间隔（秒） |
-| `captcha_mode` | `manual` | `manual` / `ticket` / `pause_exit`，不绕过滑块验证 |
+| `captcha_mode` | `auto` | `auto` / `cdp` / `relay` / `manual` / `ticket` / `pause_exit` |
+| `captcha_auto_retries` | `3` | `auto` 模式刷新重试次数 |
+| `captcha_min_confidence` | `0.55` | 缺口识别最低置信度，低于此值不提交 |
+| `captcha_relay_timeout` / `captcha_relay_port` | `180` / `0` | `relay` 扫码协同等待超时与本地端口（0 自动分配） |
 | `subscribe_mode` | `skip` | `auto_cdp` 通过小程序弹微信原生订阅授权框；`skip` 跳过 |
+
+## 滑块人机验证（参考 CapchaBot + Sakura）
+
+小程序验证码由官方插件 `wx1fe8d9a3cb067a75` 提供，网关 `https://turing.captcha.qcloud.com`：
+
+1. `GET /cap_union_prehandle?aid=<captchaId>&customize_aid=<captchaId>&lang=zh-cn&userLanguage=zh-cn&pluginVersion=3` 返回 JSONP，含 `sess` 与 `data.dyn_show_info`（`bg_elem_cfg.img_url`、`sprite_url`、`fg_elem_list`）。
+2. `GET <domain + img_url>` 获取背景图（含白色拼图缺口轮廓），`GET <domain + sprite_url>` 获取精灵图（含拼图块与滑块）。
+3. **缺口识别**（`captcha_solver.py`）：从精灵图裁出拼图块，以多组内边距对背景图做归一化互相关（NCC），并叠加白描边对齐分消除重复纹理/多候选缺口歧义；仅水平移动（`move_factor=[1,0]`），y 固定为 `init_pos[1]`，`track_limit` 约束 x 范围。`simulate_drag_trajectory()` 提供 CapchaBot 风格的拟人轨迹（按下停顿 ~500ms + 缓入缓出微抖动）。
+4. `POST /cap_union_new_verify`（`application/x-www-form-urlencoded`）提交 `{sess, ans}`，其中 `ans = [{"elem_id":1,"type":"DynAnswerType_POS","data":"x,y"}]`；`errorCode=0` 时返回 `ticket`，作为 `captchaToken` 随预约请求提交。`errorCode=50` 为答案错误，`12` 为校验异常/风控（此时自动降级到人工协同）。
+
+六种策略：
+
+| `captcha_mode` | 说明 |
+|---|---|
+| `auto`（默认） | 自动识别并提交；失败自动降级到 `cdp` 弹窗人工滑动 |
+| `cdp` | 通过 CDP 唤起小程序 `#reservation-captcha` 组件，本人滑动后拦截 `triggerVerify` 回传 ticket |
+| `relay` | Sakura 兼容本地 HTTP 服务（`/request/request/$id`、`/request/complete/$id`）+ 二维码，手机完成后自动回传 ticket |
+| `manual` / `ticket` / `pause_exit` | 终端手输 ticket / 使用预填 ticket / 立即停止 |
+
+测试用例与真实样本（`evidence/captcha/`）验证了缺口识别（两张真实腾讯滑块样本均精确到 ±3px）、拟人轨迹、PoW 求解、Sakura 协议闭环和完整求解链路，全程离线不触碰线上验证码服务。
 
 ## 逆向结论摘要
 
@@ -112,6 +135,7 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 ```text
 main.py                        # 交互式 TUI、向导、主循环、工具菜单
 cygo_api.py                    # 签名客户端、登录与凭据、防风控、目录解析
+captcha_solver.py              # 腾讯滑块识别（CapchaBot 思路）+ CDP/Sakura 人工协同
 auto_reserve.mjs               # 早期 Node CLI 版本（保留作为纯命令行备选）
 test_cygo.py                   # 解析 / TUI Mock / 状态机 / 登录层测试
 requirements.txt               # Python 运行依赖
@@ -132,4 +156,4 @@ git push origin v1.0.0
 
 ## 免责声明
 
-本工具仅用于学习与本人账号的合规自动化。作者不对滥用、账号封禁或违反平台条款的行为承担责任；人机验证（腾讯滑块）与订阅授权均需本人完成，程序不提供任何绕过实现。
+本工具仅用于学习与本人账号的合规自动化。作者不对滥用、账号封禁或违反平台条款的行为承担责任；`auto` 模式仅用于本人账号遇到滑块时的辅助识别，平台可能随时调整风控策略并要求人工完成，非滑块类型及 `cdp`/`relay`/`manual` 模式均由本人完成验证；订阅授权也需本人确认。

@@ -1,0 +1,120 @@
+{
+  "state": 1,
+  "ticket": "",
+  "capclass": "1",
+  "subcapclass": "2402",
+  "src_1": "cap_union_new_show",
+  "src_2": "template/new_placeholder.html",
+  "src_3": "template/new_slide_placeholder.html",
+  "sess": "s02UClvpMfUPvkeiBQw8DNF_SXUDeR0L81GbgVIO6zCk_Xfxhqxb9W-_hzFotvI3fdUiNV_2x7rC8Kd3hoGLM4vFIJ6j5D6O1axCgubBB8YVzOolwWNvH7pGguQLPmPnCgi7-NHLZpbXzpRQQ3pTqWiMksPO3Ul6kIifVSbn2-Qk6uLFtrAf-WGZV8oFz2K6m6-QiRnhKEgK2C8zHmv4X4DZAscdJgMmLadY5ntl3hzNdNgMOK5EobhGndvqvVg_FRgFNJ40Me-Rw_m7VtyHhHkUzfncZizQEdyFt0CpsWO8faRIXKO-mi3Ohx8dGZubTG10OyIkOmpSDEkXj3Gb0WjiOKPl3cCI61C2G-v-xyFpwS2cqjV64OcaS3OXJ2T84f",
+  "randstr": "",
+  "sid": "1901780450178039808",
+  "log_js": "",
+  "data": {
+    "comm_captcha_cfg": {
+      "tdc_path": "/tdc.js?app_data=1901780450178039808&t=1769312488",
+      "feedback_url": "https://support.qq.com/products/304457",
+      "pow_cfg": {
+        "prefix": "1ceb078ca0cefd5#",
+        "md5": "09ca446775157ee939ba965fac4aa0e8"
+      }
+    },
+    "dyn_show_info": {
+      "lang": "zh-cn",
+      "instruction": "拖动下方滑块完成拼图",
+      "bg_elem_cfg": {
+        "sprite_pos": [
+          0,
+          0
+        ],
+        "size_2d": [
+          672,
+          480
+        ],
+        "img_url": "/cap_union_new_getcapbysig?img_index=1&image=026209000000002500000015e5a0e61427c9&sess=s0wylLr-TSJizsvG7uWntA0h22uQG0wVI5B5IV9A2wELg4Tmm0Uu0p97kQr-H2_SvdAwlCgyRqNTxpDJ5OJs__DUkLx2n9aQXoc39w5OSECUK6gIoVw2I4hLC5tY8eU89mVqVLJpnzVcb1rMT5oPeSK5zQz-av-yfToe5AWquve6-Sw_0vxMwwGLIK-18jKFnaVQV4d12yJjn7kq-90NDMBtuYYZaPqTXa9XOpk4xIMxh6Fzf-jeB5e6XpMMRkJTi7GrI9ttjxdBReHWJjAzXRVCtH2xzxlRz5zCqkWh-l3kJ9ve4jY3Ut9cA-_1doCl3D4pTR-T70nOV1Yh2f_T9N_DuDpEYcGa0OIcl1OCsKKWMUt_UmUC85Aon0clHFOM60"
+      },
+      "fg_elem_list": [
+        {
+          "id": 3,
+          "sprite_pos": [
+            0,
+            422
+          ],
+          "size_2d": [
+            672,
+            32
+          ],
+          "init_pos": [
+            0,
+            422
+          ]
+        },
+        {
+          "id": 1,
+          "sprite_pos": [
+            140,
+            490
+          ],
+          "size_2d": [
+            120,
+            120
+          ],
+          "init_pos": [
+            50,
+            205
+          ],
+          "move_cfg": {
+            "track_limit": "x>=50&&x<=552",
+            "move_factor": [
+              1,
+              0
+            ],
+            "data_type": [
+              "DynAnswerType_POS"
+            ]
+          }
+        },
+        {
+          "id": 2,
+          "sprite_pos": [
+            0,
+            490
+          ],
+          "size_2d": [
+            130,
+            70
+          ],
+          "init_pos": [
+            45,
+            402
+          ],
+          "move_cfg": {
+            "track_limit": "x>=50&&x<=552",
+            "move_factor": [
+              1,
+              0
+            ]
+          },
+          "type": "slider"
+        }
+      ],
+      "fg_binding_list": [
+        {
+          "master": 1,
+          "slave": 2,
+          "bind_type": "DynBindType_DX_DX",
+          "bind_factor": 1
+        },
+        {
+          "master": 2,
+          "slave": 1,
+          "bind_type": "DynBindType_DX_DX",
+          "bind_factor": 1
+        }
+      ],
+      "sprite_url": "/cap_union_new_getcapbysig?img_index=0&image=026209000000002500000015e5a0e61427c9&sess=s0wylLr-TSJizsvG7uWntA0h22uQG0wVI5B5IV9A2wELg4Tmm0Uu0p97kQr-H2_SvdAwlCgyRqNTxpDJ5OJs__DUkLx2n9aQXoc39w5OSECUK6gIoVw2I4hLC5tY8eU89mVqVLJpnzVcb1rMT5oPeSK5zQz-av-yfToe5AWquve6-Sw_0vxMwwGLIK-18jKFnaVQV4d12yJjn7kq-90NDMBtuYYZaPqTXa9XOpk4xIMxh6Fzf-jeB5e6XpMMRkJTi7GrI9ttjxdBReHWJjAzXRVCtH2xzxlRz5zCqkWh-l3kJ9ve4jY3Ut9cA-_1doCl3D4pTR-T70nOV1Yh2f_T9N_DuDpEYcGa0OIcl1OCsKKWMUt_UmUC85Aon0clHFOM60",
+      "color_scheme": "#0057d4"
+    }
+  },
+  "uip": "161.114.15.243"
+}

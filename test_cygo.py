@@ -188,7 +188,8 @@ def test_state_machine():
     # 用 dry_run=False + MockAPI 测试状态机各分支，不接触网络
     cfg = dict(m.DEFAULT_CONFIG)
     cfg.update({"mode": "direct", "window_sec": 0.5, "max_minutes": 0.01, "max_success": 1,
-                "order_delay": 0.05, "co_delay": 0, "jitter_ms": 0, "risk_action": "stop"})
+                "order_delay": 0.05, "co_delay": 0, "jitter_ms": 0, "risk_action": "stop",
+                "captcha_mode": "manual"})  # 保持离线，不触碰真实腾讯验证码服务
     m.PB = ScriptedBackend([])
     h = m.CygoHunter(cfg, dry_run=False)
 
@@ -407,9 +408,78 @@ def test_login_layer():
     print("[PASS] test_login_layer")
 
 
+def test_captcha_solver():
+    import json as _json
+    import threading
+    import requests as _requests
+    import captcha_solver as cs
+
+    ev = Path(__file__).resolve().parent / "evidence" / "captcha"
+    for name, prefix, expect_x in [("sample", "sample", 480), ("live", "live", 526)]:
+        d = _json.loads((ev / f"{prefix}_prehandle.json").read_text(encoding="utf-8")) if prefix == "live" else _json.loads((ev / "prehandle_slider.json").read_text(encoding="utf-8"))
+        dyn = d["data"]["dyn_show_info"]
+        bg = (ev / f"{name}_bg.png").read_bytes()
+        sp = (ev / f"{name}_sprite.png").read_bytes()
+        ans = cs.detect_slider_answer(dyn, bg, sp)
+        assert ans is not None, f"{name}: 未识别到缺口"
+        assert abs(int(ans["data"].split(",")[0]) - expect_x) <= 3, f"{name}: {ans}"
+        assert ans["confidence"] >= 0.6, f"{name}: 置信度偏低 {ans}"
+
+    traj = cs.simulate_drag_trajectory(50, 205, 430)
+    assert len(traj) >= 20 and abs(traj[-1][0] - 480) < 2
+    assert cs.solve_pow("1ceb078ca0cefd5#", "09ca446775157ee939ba965fac4aa0e8") == "88181"
+
+    # Sakura 兼容协议本地闭环
+    relay = cs.SakuraRelay("194145138", timeout=5).start()
+    try:
+        r = _requests.get(f"http://127.0.0.1:{relay.port}/request/request/{relay.req_id}", timeout=5)
+        assert r.status_code == 200 and r.json()["data"]["type"] == "slider"
+        assert r.json()["rspuri"] == f"/request/complete/{relay.req_id}"
+        threading.Thread(
+            target=lambda: _requests.post(
+                f"http://127.0.0.1:{relay.port}/request/complete/{relay.req_id}",
+                data="ticket-test-001", timeout=5,
+            ), daemon=True,
+        ).start()
+        assert relay.wait(5) == "ticket-test-001"
+    finally:
+        relay.stop()
+
+    # TencentCaptchaSolver.solve 使用本地夹具模拟完整求解链路
+    d = _json.loads((ev / "live_prehandle.json").read_text(encoding="utf-8"))
+    dyn = d["data"]["dyn_show_info"]
+    bg = (ev / "live_bg.png").read_bytes()
+    sp = (ev / "live_sprite.png").read_bytes()
+
+    class FakeResp:
+        def __init__(self, text="", content=b"", status_code=200):
+            self.text, self.content, self.status_code = text, content, status_code
+        def json(self):
+            return _json.loads(self.text)
+
+    class FakeSession:
+        def get(self, url, **kw):
+            if "prehandle" in url:
+                return FakeResp("(" + _json.dumps(d) + ")")
+            if "img_index=1" in url:
+                return FakeResp(content=bg)
+            if "img_index=0" in url:
+                return FakeResp(content=sp)
+            return FakeResp(status_code=404)
+        def post(self, url, data=None, **kw):
+            ans = _json.loads(data["ans"])[0]
+            assert ans["data"] == "526,206" and data["sess"] == d["sess"]
+            return FakeResp(_json.dumps({"errorCode": "0", "ticket": "t-mock-ok", "randstr": "@R"}))
+
+    solver = cs.TencentCaptchaSolver("194145138", session=FakeSession())
+    assert solver.solve(max_rounds=1) == "t-mock-ok"
+    print("[PASS] test_captcha_solver")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_wizard_and_loop()
     test_state_machine()
     test_login_layer()
+    test_captcha_solver()
     print("ALL TESTS PASSED")

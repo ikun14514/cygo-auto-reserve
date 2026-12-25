@@ -2,3 +2,6 @@ noneprompt==0.1.11
 loguru>=0.7,<1
 requests>=2.31,<3
 websocket-client>=1.7,<2
+pillow>=10,<13
+numpy>=1.26,<3
+qrcode>=7.4,<9

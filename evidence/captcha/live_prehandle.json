@@ -1,0 +1,120 @@
+{
+  "state": 1,
+  "ticket": "",
+  "capclass": "1",
+  "subcapclass": "2402",
+  "src_1": "cap_union_new_show",
+  "src_2": "template/new_placeholder.html",
+  "src_3": "template/new_slide_placeholder.html",
+  "sess": "s0N6q24mfUBmMBLQkxR92nlVvmo5Kfe8GoFDBC3ykTDRFwkLSIWOqep9JXXSzixl64UdoPXUga4fjrQsuqxpAtsoOX9QEelxqg5PSxgcm_hAB-gB00U1mJVpmP91xw-RP6fRNvlYNp0_gyh-egb9ojOQ-ED0zgR_akn57vm943SEHJkzCHc_0vJeRboU_D1VLuzSdSTq3oh7PLOHatHaH-gsaCoeKhTB6YOSyRM0hA9seBA62AGhPQE7V3swsuIqShtvgx5_oijywBBh-LvYfus5boTl52XmPRVUJIHb321cIz38URnkTfZB2IxpXi8wRU1C7B30MKvgJsXZj4FZP2VvLjUgZA9Jh98trwTydfLI1fCHQSvM59p-ZG3T2bPszEQFf5M0BFCzC2fUjHXhwJTnE9_J2WfAaWOpFudRcxPXLmhky1MUbK9S3Lp4dNRFm_n1ccTxVLkcTIBAqEAlN4gw**",
+  "randstr": "",
+  "sid": "1901781779017224192",
+  "log_js": "",
+  "data": {
+    "comm_captcha_cfg": {
+      "tdc_path": "/tdc.js?app_data=1901781779017224192&t=173667768",
+      "feedback_url": "https://support.qq.com/products/304457",
+      "pow_cfg": {
+        "prefix": "bb1f0aa3796d8ae3#",
+        "md5": "caa3c9c6a3308a03078b2aee5bdfc157"
+      }
+    },
+    "dyn_show_info": {
+      "lang": "zh-cn",
+      "instruction": "拖动下方滑块完成拼图",
+      "bg_elem_cfg": {
+        "sprite_pos": [
+          0,
+          0
+        ],
+        "size_2d": [
+          672,
+          480
+        ],
+        "img_url": "/cap_union_new_getcapbysig?img_index=1&image=026209000002002d00000015e5a0cc1427e9&sess=s0qzh1J63kg6lh2yU0yNnxN4eK25yW80X1DyHDXmFKtcJzPmr5o_TGR7qxx8c3NLipV2Lyi-LdQJsrgjCw14Y6SNnTJQp5fpsO7F9MgZ0Gv8XPKYuT7NWuN5URwrw61U6ctuQwBaYknsCVR8ovSJkRmYXDOW3iK2DyEzozMfk3blx0emdodaJx6FB5UAuMIoKbY9fTsu9bVdnsQcaHb31NZ5rU0YRsaNmzWwKlrzxHGP3RsnyuE36lJdVJ0WcP6BMwKNWLtb1eWELWKDBgynrGTQxWw47dVgrHNalUgXc343gB3HzQfqqstCYNLue82k-dyzelUO5AlCiwVtoF8i7i_5IAdsz_7jgaNFQYICpLOzBOdwp8bzu6aj5l6fyQjd3EbONurcYfD-W8gFC327l0HX0xgBVZnq--DumbPXLnzXL0agTp6JdsfX8E0Ond9uX8tj3F35D2lukxUjXCEM0-vA**"
+      },
+      "fg_elem_list": [
+        {
+          "id": 3,
+          "sprite_pos": [
+            0,
+            422
+          ],
+          "size_2d": [
+            672,
+            32
+          ],
+          "init_pos": [
+            0,
+            422
+          ]
+        },
+        {
+          "id": 1,
+          "sprite_pos": [
+            140,
+            490
+          ],
+          "size_2d": [
+            120,
+            120
+          ],
+          "init_pos": [
+            50,
+            206
+          ],
+          "move_cfg": {
+            "track_limit": "x>=50&&x<=552",
+            "move_factor": [
+              1,
+              0
+            ],
+            "data_type": [
+              "DynAnswerType_POS"
+            ]
+          }
+        },
+        {
+          "id": 2,
+          "sprite_pos": [
+            0,
+            490
+          ],
+          "size_2d": [
+            130,
+            70
+          ],
+          "init_pos": [
+            45,
+            402
+          ],
+          "move_cfg": {
+            "track_limit": "x>=50&&x<=552",
+            "move_factor": [
+              1,
+              0
+            ]
+          },
+          "type": "slider"
+        }
+      ],
+      "fg_binding_list": [
+        {
+          "master": 1,
+          "slave": 2,
+          "bind_type": "DynBindType_DX_DX",
+          "bind_factor": 1
+        },
+        {
+          "master": 2,
+          "slave": 1,
+          "bind_type": "DynBindType_DX_DX",
+          "bind_factor": 1
+        }
+      ],
+      "sprite_url": "/cap_union_new_getcapbysig?img_index=0&image=026209000002002d00000015e5a0cc1427e9&sess=s0qzh1J63kg6lh2yU0yNnxN4eK25yW80X1DyHDXmFKtcJzPmr5o_TGR7qxx8c3NLipV2Lyi-LdQJsrgjCw14Y6SNnTJQp5fpsO7F9MgZ0Gv8XPKYuT7NWuN5URwrw61U6ctuQwBaYknsCVR8ovSJkRmYXDOW3iK2DyEzozMfk3blx0emdodaJx6FB5UAuMIoKbY9fTsu9bVdnsQcaHb31NZ5rU0YRsaNmzWwKlrzxHGP3RsnyuE36lJdVJ0WcP6BMwKNWLtb1eWELWKDBgynrGTQxWw47dVgrHNalUgXc343gB3HzQfqqstCYNLue82k-dyzelUO5AlCiwVtoF8i7i_5IAdsz_7jgaNFQYICpLOzBOdwp8bzu6aj5l6fyQjd3EbONurcYfD-W8gFC327l0HX0xgBVZnq--DumbPXLnzXL0agTp6JdsfX8E0Ond9uX8tj3F35D2lukxUjXCEM0-vA**",
+      "color_scheme": "#0057d4"
+    }
+  },
+  "uip": "161.114.15.243"
+}
