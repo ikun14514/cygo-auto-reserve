@@ -42,15 +42,18 @@ jobs:
             arch: x86_64
             artifact: cygo-reserve-linux-x86_64
             bin: dist/cygo-reserve
-          - os: macos-13
+          - os: macos-15-intel
             arch: x86_64
             artifact: cygo-reserve-macos-x86_64
             bin: dist/cygo-reserve
-          - os: macos-14
+          - os: macos-15
             arch: arm64
             artifact: cygo-reserve-macos-arm64
             bin: dist/cygo-reserve
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

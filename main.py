@@ -26,6 +26,14 @@ import requests
 import noneprompt
 from noneprompt import Choice, ListPrompt, CheckboxPrompt, InputPrompt, ConfirmPrompt, CancelledError
 
+# Windows 控制台默认 cp1252/gbk 无法输出中文帮助与日志，统一切换到 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 from cygo_api import (
     BASE, DEFAULT_CDP, APPID, CN_TZ, CygoAPI, RiskGuard, ApiException,
     ERR_TEXT, normalize_cdp_url, date_key_cn, fmt_cn, op_id, parse_ms,
