@@ -5,4 +5,4 @@ websocket-client>=1.7,<2
 pillow>=10,<13
 numpy>=1.26,<3
 qrcode>=7.4,<9
-ddddocr>=1.0.5,<2   # 文字点选识别（自动带 onnxruntime）；缺失时自动降级人工
+ddddocr==1.0.6   # 文字点选识别（自动带 onnxruntime）；缺失时自动降级人工
