@@ -1,0 +1,4 @@
+noneprompt==0.1.11
+loguru>=0.7,<1
+requests>=2.31,<3
+websocket-client>=1.7,<2

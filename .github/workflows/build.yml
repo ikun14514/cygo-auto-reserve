@@ -1,0 +1,106 @@
+name: Build Binaries
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Unit & Mock Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Run tests
+        run: python test_cygo.py
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x86_64
+            artifact: cygo-reserve-windows-x86_64.exe
+            bin: dist/cygo-reserve.exe
+          - os: ubuntu-22.04
+            arch: x86_64
+            artifact: cygo-reserve-linux-x86_64
+            bin: dist/cygo-reserve
+          - os: macos-13
+            arch: x86_64
+            artifact: cygo-reserve-macos-x86_64
+            bin: dist/cygo-reserve
+          - os: macos-14
+            arch: arm64
+            artifact: cygo-reserve-macos-arm64
+            bin: dist/cygo-reserve
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.11,<7"
+      - name: Build binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console `
+            --name cygo-reserve `
+            --collect-all noneprompt --collect-all prompt_toolkit `
+            --hidden-import websocket `
+            main.py
+          Copy-Item "${{ matrix.bin }}" "${{ matrix.artifact }}"
+      - name: Build binary (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console \
+            --name cygo-reserve \
+            --collect-all noneprompt --collect-all prompt_toolkit \
+            --hidden-import websocket \
+            main.py
+          cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
+          chmod +x "${{ matrix.artifact }}"
+      - name: Smoke test
+        shell: bash
+        run: ./"${{ matrix.artifact }}" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach binaries to Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

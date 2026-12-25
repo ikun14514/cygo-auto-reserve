@@ -1,0 +1,3 @@
+define("config/env.js",function(require,module,exports,window,document,frames,self,location,navigator,localStorage,history,Caches,screen,alert,confirm,prompt,XMLHttpRequest,WebSocket,Reporter,webkit,WeixinJSCore){
+"use strict";var e=Object.freeze({version:"1.0.0",clientId:"cygo-xcx",baseUrl:"https://formal.ciyuango.com.cn".replace(/\/+$/,""),development:!0,localSign:!0,requestTimeout:15e3});exports.env=e,exports.getApiBaseUrl=function(){if(!/^https?:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(e.baseUrl))throw new Error("请先配置有效的接口地址");if(!e.development&&!e.baseUrl.startsWith("https://"))throw new Error("正式环境接口必须使用 HTTPS");return e.baseUrl};
+},{isPage:false,isComponent:false,currentFile:'config/env.js'});
