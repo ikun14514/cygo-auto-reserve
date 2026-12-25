@@ -64,7 +64,11 @@ DEFAULT_CONFIG = {
     "max_minutes": 30.0,             # 最长运行时间（分钟）
     "max_success": 1,                # 成功预约目标次数
     "lead_ms": 0,                    # 开抢提前触发量（毫秒）
-    "time_offset": 0.0,              # 手动时间偏移（秒），叠加在服务端自动校时之上
+    "time_offset": 0.0,              # 手动时间偏移（秒），叠加在自动校时之上
+    "time_sync": "auto",             # auto（后端为准+NTP交叉校验）/ backend / ntp
+    "ntp_servers": ["ntp.aliyun.com", "ntp.tencent.com", "time.cloudflare.com", "pool.ntp.org"],
+    "ntp_timeout": 1.5,              # 单个 NTP 请求超时（秒）
+    "ntp_check_interval": 600.0,     # auto 模式下 NTP 交叉校验间隔（秒）
     "order_timeout": 10.0,
     # ---- 防风控参数（BHYG 412 -> pause 60s -> ConfirmPrompt 思路） ----
     "jitter_ms": 150,                # 请求间隔随机抖动（毫秒）
@@ -378,6 +382,14 @@ def wizard_loop_params(cfg: dict):
     cfg["max_minutes"] = ask_float("任务最长运行时间（分钟）", cfg.get("max_minutes", 30.0), 0.2)
     cfg["max_success"] = ask_int("目标成功预约次数（单账号，注意活动限约规则）", cfg.get("max_success", 1), 1)
     cfg["time_offset"] = ask_float("手动时间偏移 time_offset（秒，在自动校时基础上叠加）", cfg.get("time_offset", 0.0), -30.0)
+    ts_choices = [
+        Choice("auto - 小程序后端 /time 为准（RTT 中点校正）+ NTP 交叉校验；后端不可用时自动用 NTP", data="auto"),
+        Choice("ntp - 优先公共 NTP（阿里/腾讯/Cloudflare/pool，UDP 123），失败回退后端", data="ntp"),
+        Choice("backend - 仅使用小程序后端 /api/open/v1/time", data="backend"),
+    ]
+    ts_keys = [c.data for c in ts_choices]
+    cfg["time_sync"] = PB.list_prompt("校时来源 time_sync", ts_choices,
+                                      default_select=max(0, ts_keys.index(cfg.get("time_sync", "auto"))))
     cfg["lead_ms"] = ask_int("开抢触发提前量 lead_ms（毫秒，提前发请求打提前量）", cfg.get("lead_ms", 0), 0)
 
     if PB.confirm_prompt("是否自定义防风控高级参数（默认已按保守策略配置）？", False):
@@ -819,7 +831,10 @@ class CygoHunter:
             raise RuntimeError("未能获取登录凭据，请确认微信开发者工具已打开且小程序已登录，调试端口可访问。")
 
         off = self.api.sync_clock()
-        logger.info(f"服务端时间已同步：偏差 {off}ms（另有手动 time_offset={self.cfg.get('time_offset', 0.0)}s）")
+        src_label = {"backend": "小程序后端 /api/open/v1/time", "ntp": "NTP", "init": "未同步"}.get(
+            self.api.time_source, self.api.time_source)
+        logger.info(f"时间校时完成（time_sync={self.cfg.get('time_sync', 'auto')}，生效来源={src_label}）："
+                    f"相对本机偏差 {off}ms，另叠加手动 time_offset={self.cfg.get('time_offset', 0.0)}s")
 
         self.prepare_targets()
         if not self.targets:
@@ -890,7 +905,8 @@ class CygoHunter:
                 next_open = min(oa for _, oa in upcoming)
                 diff_ms = next_open - now_ms - int(self.cfg.get("lead_ms", 0))
                 if diff_ms > 60000:
-                    logger.info(f"距离开抢还有 {diff_ms / 1000:.0f} 秒（每 30s 同步一次服务端时钟）")
+                    logger.info(f"距离开抢还有 {diff_ms / 1000:.0f} 秒（每 30s 重新校时，time_sync="
+                                f"{self.cfg.get('time_sync', 'auto')}）")
                     time.sleep(min(30.0, diff_ms / 1000.0 - 30))
                     self.api.sync_clock()
                     continue

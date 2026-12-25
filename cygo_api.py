@@ -28,6 +28,8 @@ import os
 import random
 import re
 import secrets
+import socket
+import struct
 import sys
 import time
 from collections import Counter, defaultdict
@@ -710,6 +712,117 @@ def filter_sessions(sessions: list[dict], venue_ids: list[str] | None = None,
     return out
 
 
+# ---------------- NTP 校时（SNTP，纯标准库 UDP/123） ----------------
+NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 到 1970-01-01 的秒数
+DEFAULT_NTP_SERVERS = [
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "time.cloudflare.com",
+    "pool.ntp.org",
+]
+
+
+def _parse_ntp_server(spec: str) -> tuple[str, int]:
+    """支持 'host'、'host:port'（默认 123）。"""
+    s = str(spec).strip()
+    if ":" in s and not s.startswith("["):
+        host, _, port = s.rpartition(":")
+        if port.isdigit():
+            return host, int(port)
+    return s, 123
+
+
+def ntp_query(host: str, port: int = 123, timeout: float = 1.5) -> dict:
+    """
+    单次 SNTP 查询（4 时间戳法，抵消网络往返误差）：
+      t0=本机发送，t1=服务器接收，t2=服务器发送，t3=本机接收
+      offset = ((t1 - t0) + (t2 - t3)) / 2, delay = (t3 - t0) - (t2 - t1)
+    返回 {server, port, offset_ms, delay_ms, stratum, server_time_ms}。
+    """
+    pkt = bytearray(48)
+    pkt[0] = 0x1B  # LI=0, VN=3, Mode=3(client)
+    t0 = time.time()
+    t0_ntp = t0 + NTP_EPOCH_DELTA
+    sec = int(t0_ntp)
+    frac = int((t0_ntp - sec) * 4294967296.0)
+    struct.pack_into("!II", pkt, 40, sec & 0xFFFFFFFF, frac & 0xFFFFFFFF)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(bytes(pkt), (host, port))
+        data = b""
+        while len(data) < 48:
+            data, _addr = sock.recvfrom(512)
+        t3 = time.time()
+    finally:
+        sock.close()
+
+    mode = data[0] & 0x07
+    stratum = data[1]
+    if mode != 4:
+        raise ValueError(f"NTP 响应模式异常：{mode}")
+    if stratum == 0 or stratum >= 16:
+        raise ValueError(f"NTP 服务器拒绝服务（stratum={stratum}）")
+
+    def _ts(off: int) -> float | None:
+        s, f = struct.unpack_from("!II", data, off)
+        if s == 0:
+            return None
+        return (s - NTP_EPOCH_DELTA) + f / 4294967296.0
+
+    t1 = _ts(32)  # 服务器接收时间戳
+    t2 = _ts(40)  # 服务器发送时间戳
+    if t1 is None or t2 is None:
+        raise ValueError("NTP 时间戳为空")
+    offset = ((t1 - t0) + (t2 - t3)) / 2.0
+    delay = (t3 - t0) - (t2 - t1)
+    return {
+        "server": host,
+        "port": port,
+        "offset_ms": offset * 1000.0,
+        "delay_ms": max(0.0, delay * 1000.0),
+        "stratum": stratum,
+        "server_time_ms": int(t2 * 1000),
+    }
+
+
+def ntp_sync(servers: list[str] | None = None, timeout: float = 1.5, samples: int = 2,
+             logger=None) -> dict | None:
+    """查询多个 NTP 服务器，每台取最小 RTT 样本，再取各服务器偏差中位数。失败返回 None。"""
+    servers = list(servers or DEFAULT_NTP_SERVERS)
+    results = []
+    for spec in servers:
+        host, port = _parse_ntp_server(spec)
+        best = None
+        for _ in range(max(1, samples)):
+            try:
+                info = ntp_query(host, port, timeout=timeout)
+            except Exception as e:
+                if logger:
+                    logger.debug(f"NTP {spec} 查询失败：{e}")
+                continue
+            if info["delay_ms"] > 2000:
+                continue
+            if best is None or info["delay_ms"] < best["delay_ms"]:
+                best = info
+        if best is not None:
+            best["spec"] = spec
+            results.append(best)
+    if not results:
+        return None
+    offs = sorted(r["offset_ms"] for r in results)
+    n = len(offs)
+    median = offs[n // 2] if n % 2 else (offs[n // 2 - 1] + offs[n // 2]) / 2.0
+    return {
+        "offset_ms": median,
+        "delay_ms": min(r["delay_ms"] for r in results),
+        "stratum": min(r["stratum"] for r in results),
+        "servers_ok": len(results),
+        "samples": results,
+    }
+
+
 # ---------------- API 客户端 ----------------
 class CygoAPI:
     def __init__(self, config: dict | None = None, logger=None, risk_guard: RiskGuard | None = None):
@@ -724,6 +837,14 @@ class CygoAPI:
         self.cdp_url = normalize_cdp_url(self.cfg.get("cdp_url") or DEFAULT_CDP)
         self.clock_offset_ms = 0
         self.manual_offset_ms = int(float(self.cfg.get("time_offset", 0.0)) * 1000)
+        self.time_source = "init"            # backend / ntp / init
+        self.backend_offset_ms = 0
+        self.backend_rtt_ms = 0
+        self.ntp_offset_ms = 0
+        self.ntp_delay_ms = 0
+        self.ntp_info = None
+        self.backend_vs_ntp_ms = None
+        self._last_ntp_check = 0.0
         self.guard = risk_guard
 
     def log_info(self, msg):
@@ -855,11 +976,93 @@ class CygoAPI:
     def server_now_ms(self) -> int:
         return int(time.time() * 1000) + self.clock_offset_ms + self.manual_offset_ms
 
-    def sync_clock(self) -> int:
+    def _apply_backend_time(self, server_time_ms: int, t_req: float, t_resp: float) -> int:
+        """用 RTT 中点估算后端时钟偏差（比直接用响应到达时刻少一半下行延迟误差）。"""
+        off = int(round(server_time_ms - (t_req + t_resp) * 500.0))
+        self.backend_offset_ms = off
+        self.backend_rtt_ms = int(round((t_resp - t_req) * 1000))
+        if not (self.cfg.get("time_sync", "auto") == "ntp" and self.time_source == "ntp"):
+            self.clock_offset_ms = off
+            self.time_source = "backend"
+        return off
+
+    def sync_clock_backend(self) -> int | None:
+        t0 = time.time()
         r = self.request("GET", "/api/open/v1/time", timeout=8, _raw=True)
+        t1 = time.time()
         st = ((r or {}).get("data") or {}).get("serverTime")
-        if st:
-            self.clock_offset_ms = int(st - time.time() * 1000)
+        if not st:
+            return None
+        return self._apply_backend_time(int(st), t0, t1)
+
+    def sync_clock_ntp(self, servers: list[str] | None = None, timeout: float | None = None) -> dict | None:
+        servers = servers or self.cfg.get("ntp_servers") or DEFAULT_NTP_SERVERS
+        tmo = float(timeout if timeout is not None else self.cfg.get("ntp_timeout", 1.5))
+        info = ntp_sync(servers, timeout=tmo, samples=2, logger=self.log)
+        self.ntp_info = info
+        if info:
+            self.ntp_offset_ms = int(round(info["offset_ms"]))
+            self.ntp_delay_ms = info["delay_ms"]
+        return info
+
+    def sync_clock(self, mode: str | None = None) -> int:
+        """
+        校时入口。
+          time_sync=backend : 仅小程序后端 GET /api/open/v1/time（RTT 中点校正）
+          time_sync=ntp     : 优先公共 NTP（4 时间戳法），失败回退后端
+          time_sync=auto    : 后端为权威基准（签名/开抢均按后端时钟），启动及每 10 分钟用 NTP 交叉校验；
+                              后端不可用时自动改用 NTP
+        """
+        mode = str(mode or self.cfg.get("time_sync", "auto")).lower()
+        if mode == "backend":
+            if self.sync_clock_backend() is not None:
+                self.log_info(f"校时[backend]：相对本机偏差 {self.clock_offset_ms}ms（HTTP RTT {self.backend_rtt_ms}ms）")
+            else:
+                self.log_warn("校时[backend]：后端 /api/open/v1/time 获取失败，沿用现有偏差")
+            return self.clock_offset_ms
+
+        if mode == "ntp":
+            info = self.sync_clock_ntp()
+            if info is not None:
+                self.clock_offset_ms = self.ntp_offset_ms
+                self.time_source = "ntp"
+                self.log_info(f"校时[ntp]：相对本机偏差 {self.clock_offset_ms}ms"
+                              f"（{info['servers_ok']} 个源，最小 RTT {info['delay_ms']:.1f}ms）")
+                return self.clock_offset_ms
+            self.log_warn("校时[ntp]：NTP 不可用（服务器可能封锁 UDP/123），回退小程序后端 /time")
+            if self.sync_clock_backend() is not None:
+                self.log_info(f"校时[backend 回退]：相对本机偏差 {self.clock_offset_ms}ms")
+            return self.clock_offset_ms
+
+        # auto
+        b = self.sync_clock_backend()
+        if b is None:
+            info = self.sync_clock_ntp()
+            if info is not None:
+                self.clock_offset_ms = self.ntp_offset_ms
+                self.time_source = "ntp"
+                self.log_warn(f"校时[auto]：后端 /time 不可用，已改用 NTP，偏差 {self.clock_offset_ms}ms")
+            else:
+                self.log_warn("校时[auto]：后端 /time 与 NTP 均不可用，沿用现有偏差")
+            return self.clock_offset_ms
+
+        now = time.time()
+        interval = float(self.cfg.get("ntp_check_interval", 600))
+        if now - self._last_ntp_check >= interval:
+            info = self.sync_clock_ntp()
+            if info is not None:
+                self._last_ntp_check = now
+                diff = int(b - self.ntp_offset_ms)
+                self.backend_vs_ntp_ms = diff
+                if abs(diff) >= 1000:
+                    self.log_warn(f"校时[auto]：后端偏差 {b}ms 与 NTP {self.ntp_offset_ms}ms 相差 {diff}ms；"
+                                  f"以小程序后端为准（签名与开抢按后端时钟）")
+                else:
+                    self.log_info(f"校时[auto]：后端 {b}ms / NTP {self.ntp_offset_ms}ms，相差 {diff}ms"
+                                  f"（以小程序后端为准，HTTP RTT {self.backend_rtt_ms}ms）")
+            else:
+                self._last_ntp_check = now - max(0.0, interval - 60.0)  # 60s 后再试
+                self.log_info(f"校时[auto]：后端 {b}ms（NTP 不可用，HTTP RTT {self.backend_rtt_ms}ms）")
         return self.clock_offset_ms
 
     def _sign_headers(self, method: str, path: str, body_str: str) -> dict:
@@ -889,6 +1092,7 @@ class CygoAPI:
         if method in ("POST", "PUT", "DELETE") and path not in SIGN_EXEMPT and self.session_secret:
             headers.update(self._sign_headers(method, path, body_str))
 
+        t_req = time.time()
         try:
             resp = self.session.request(
                 method, BASE + path, params=query or None, data=body_bytes,
@@ -898,6 +1102,7 @@ class CygoAPI:
             return {"code": "TIMEOUT", "msg": "请求超时", "http_status": 0}
         except requests.exceptions.RequestException as e:
             return {"code": "NETWORK", "msg": f"网络异常: {e}", "http_status": 0}
+        t_resp = time.time()
 
         http_status = resp.status_code
         try:
@@ -912,7 +1117,7 @@ class CygoAPI:
                 j["code"] = http_status
             return j
         if isinstance(j.get("serverTime"), int):
-            self.clock_offset_ms = j["serverTime"] - int(time.time() * 1000)
+            self._apply_backend_time(int(j["serverTime"]), t_req, t_resp)
         return j
 
     # ---- 活动/场次/门店 ----

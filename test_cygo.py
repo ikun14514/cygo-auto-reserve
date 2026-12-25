@@ -168,6 +168,7 @@ def test_wizard_and_loop():
         "10",       # max_minutes
         "1",        # max_success
         "0.05",     # time_offset
+        "auto",     # time_sync
         "50",       # lead_ms
         True,       # 自定义防风控参数
         "150",      # jitter_ms
@@ -180,7 +181,7 @@ def test_wizard_and_loop():
     ])
     m.wizard_loop_params(cfg)
     assert cfg["mode"] == "time" and cfg["status_delay"] == 2.5 and cfg["risk_action"] == "pause"
-    assert cfg["max_minutes"] == 10.0 and cfg["lead_ms"] == 50
+    assert cfg["max_minutes"] == 10.0 and cfg["lead_ms"] == 50 and cfg["time_sync"] == "auto"
     print("[PASS] test_wizard_and_loop")
 
 
@@ -552,10 +553,72 @@ def test_captcha_solver():
     print("[PASS] test_captcha_solver")
 
 
+def test_ntp_sync():
+    import socket
+    import struct
+    import threading
+
+    server_time_offset = 2.5  # 模拟服务器比本机快 2.5s
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def _serve():
+        srv.settimeout(0.15)
+        while not stop.is_set():
+            try:
+                data, addr = srv.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 48:
+                continue
+            s0, f0 = struct.unpack_from("!II", data, 40)
+            now_ntp = c.time.time() + c.NTP_EPOCH_DELTA + server_time_offset
+            s2 = int(now_ntp)
+            f2 = int((now_ntp - s2) * 4294967296.0)
+            s1 = int(now_ntp - 0.001)
+            f1 = int((now_ntp - 0.001 - s1) * 4294967296.0)
+            resp = bytearray(48)
+            resp[0] = 0x1C  # LI=0 VN=3 Mode=4(server)
+            resp[1] = 2    # stratum
+            struct.pack_into("!II", resp, 24, s0, f0)  # originate 回显请求发送时间
+            struct.pack_into("!II", resp, 32, s1, f1)  # receive
+            struct.pack_into("!II", resp, 40, s2, f2)  # transmit
+            srv.sendto(bytes(resp), addr)
+
+    th = threading.Thread(target=_serve, daemon=True)
+    th.start()
+    try:
+        info = cs_ntp = __import__("cygo_api").ntp_query("127.0.0.1", port, timeout=1.0)
+        assert info["stratum"] == 2 and abs(info["offset_ms"] - 2500) < 120, info
+        api = __import__("cygo_api").CygoAPI({
+            "time_sync": "ntp", "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
+        })
+        off = api.sync_clock()
+        assert api.time_source == "ntp" and abs(off - 2500) < 150, (off, api.time_source)
+        assert abs(api.server_now_ms() - int((c.time.time() + 2.5) * 1000)) < 250
+        # auto 模式：后端可用时以 /time 为准，NTP 仅交叉校验
+        api2 = __import__("cygo_api").CygoAPI({
+            "time_sync": "auto", "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
+        })
+        api2.backend_offset_ms = 0
+        api2.sync_clock_backend = lambda: None  # 模拟后端不可用
+        api2.sync_clock("auto")
+        assert api2.time_source == "ntp" and abs(api2.clock_offset_ms - 2500) < 150
+    finally:
+        stop.set()
+        srv.close()
+    print("[PASS] test_ntp_sync")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_wizard_and_loop()
     test_state_machine()
     test_login_layer()
     test_captcha_solver()
+    test_ntp_sync()
     print("ALL TESTS PASSED")

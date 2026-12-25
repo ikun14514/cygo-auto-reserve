@@ -83,7 +83,11 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `max_minutes` | `30.0` | 最长运行时长（分钟） |
 | `max_success` | `1` | 成功预约目标次数（请按活动限约规则设置） |
 | `lead_ms` | `0` | 开抢提前触发量（毫秒） |
-| `time_offset` | `0.0` | 手动时间偏移（秒），叠加在服务端自动校时之上 |
+| `time_offset` | `0.0` | 手动时间偏移（秒），叠加在自动校时之上 |
+| `time_sync` | `auto` | `auto`（后端为准 + NTP 交叉校验，后端失败用 NTP）/ `backend`（仅后端）/ `ntp`（优先 NTP，失败回退后端） |
+| `ntp_servers` | 阿里/腾讯/Cloudflare/pool | NTP 服务器列表，支持 `host` 或 `host:port` |
+| `ntp_timeout` | `1.5` | 单个 NTP 查询超时（秒） |
+| `ntp_check_interval` | `600` | `auto` 模式下 NTP 交叉校验间隔（秒） |
 | `jitter_ms` | `150` | 请求间隔随机抖动上限（毫秒） |
 | `risk_action` | `ask` | 触发风控后的策略：`ask` / `pause` / `stop` |
 | `risk_pause_sec` / `risk_pause_max_sec` | `60` / `300` | 风控冷却基础时长与指数退避上限（秒） |
@@ -126,6 +130,15 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 测试用例与真实样本（`evidence/captcha/`）离线验证了：滑块缺口（两张样本精确到 ±3px）、文字点选（`倍 薄 安` 识别与顺序正确）、图标点选（三张样本含困难背景）、最优分配、拟人轨迹、PoW、Sakura 协议闭环与完整求解链路。`ddddocr` 缺失时仅文字点选会降级人工，其余功能不受影响。
 
 **线上实测**：接入 PoW 后，同一出口 IP 连续多轮自动求解均返回 `errorCode=0` 并取得 144 字符 `ticket`，覆盖滑块拼图、文字点选、图标点选三类验证码；点选偶发识别失败会自动刷新重试（`max_rounds` 次）再降级 `cdp`/人工。
+
+## 校时机制（后端 `/time` 与 NTP）
+
+- **默认 `time_sync=auto`**：`基准 = 小程序后端 GET /api/open/v1/time`。进入开抢前等待后，**每 30s 拉的是小程序后端 `/time`**（不是 NTP）；所有携带 `serverTime` 的接口响应也会顺带更新。NTP 仅在启动时、之后每 10 分钟做一次交叉校验；若后端 `/time` 不可用则自动改用 NTP。
+- **`time_sync=ntp`**：30s 刷新优先走公共 NTP（`ntp.aliyun.com`、`ntp.tencent.com`、`time.cloudflare.com`、`pool.ntp.org`，纯标准库 UDP/123，4 时间戳法：`offset=((t1-t0)+(t2-t3))/2`），失败回退后端。
+- **`time_sync=backend`**：仅使用后端 `/time`。
+- 后端校时已从「响应到达时刻」改为 **HTTP RTT 中点**估算（`serverTime - (t_req+t_resp)/2`），抵消约一半往返延迟误差。
+- 为什么 `auto` 以后端为准：`X-Ts` 签名由后端按自己的时钟校验（偏差过大报 `40103`），场次 `signupStart` 也是后端时钟的 epoch，因此开抢与签名都必须对齐后端；NTP 用于交叉校验/兜底。
+- 本机实测：NTP 4 源成功（中位偏差 +353ms，最小 RTT 26.7ms）；同期经本地 HTTP 代理访问后端 `/time` 得 +668ms（RTT 1019ms），两者相差约 315ms，提示代理路径会放大后端校时误差——服务器直连时 RTT 更小、偏差会更接近。
 
 ## 逆向结论摘要
 
