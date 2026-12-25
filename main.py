@@ -61,7 +61,7 @@ DEFAULT_CONFIG = {
     "co_delay": 0.0,                 # 创建订单请求前置延时（秒）
     "order_delay": 0.8,              # 抢购窗口内每次提交间隔（秒）
     "window_sec": 20.0,              # 单次集中抢购窗口时长（秒，对应 BHYG detect 20s 窗口）
-    "max_minutes": 30.0,             # 最长运行时间（分钟）
+    "max_minutes": 30.0,             # 最长运行时间（分钟）；定时模式下从开抢时刻起算，自动延长截止时间避免开抢前被截断
     "max_success": 1,                # 成功预约目标次数
     "lead_ms": 0,                    # 开抢提前触发量（毫秒）
     "time_offset": 0.0,              # 手动时间偏移（秒），叠加在自动校时之上
@@ -814,6 +814,21 @@ class CygoHunter:
             base = float(self.cfg.get("near_sync_sec", 30.0))
         return max(5.0, base * random.uniform(0.85, 1.15))
 
+    def _extend_deadline_for_open(self, deadline: float, next_open_ms: int) -> float:
+        """定时模式截止时间自适应：max_minutes 以「开抢时刻」为起点计算，
+        若已知开抢时间晚于当前截止时间，自动延长到 开抢 + max_minutes + 窗口时长，
+        避免无人值守时任务在开抢前被 max_minutes 截断。"""
+        if next_open_ms <= 0:
+            return deadline
+        budget = float(self.cfg.get("max_minutes", 30.0)) * 60.0
+        need = next_open_ms / 1000.0 + budget + float(self.cfg.get("window_sec", 20.0))
+        if need > deadline + 1.0:
+            logger.info(f"定时模式自动延长任务截止时间：开抢 {fmt_cn(next_open_ms)} + max_minutes="
+                        f"{self.cfg.get('max_minutes', 30.0)} 分钟 → 截止 {fmt_cn(int(need * 1000))}"
+                        f"（原截止 {fmt_cn(int(deadline * 1000))}）")
+            return need
+        return deadline
+
     def _targets_ready_now(self) -> list[tuple[dict, float]]:
         """返回 (目标, 该目标的开抢时间ms) 列表，开抢时间未知时视为立即可抢。"""
         now = self.api.server_now_ms()
@@ -943,15 +958,12 @@ class CygoHunter:
             # 定时模式（BHYG mode_time 思路：提前 60s 粗等 -> 到点触发窗口 -> 窗口外持续窗口重试直到 deadline）
             logger.info("【定时模式】启动")
             if not any(int(t.get("signup_start_at") or 0) for t in self.targets):
-                for t, _oa in self._targets_ready_now():  # 预先解析开抢时间（带缓存）用于截止时间校验
+                for t, _oa in self._targets_ready_now():  # 预先解析开抢时间（带缓存）用于截止时间计算
                     if t.get("signup_start_at"):
                         break
             known_opens = [int(t.get("signup_start_at") or 0) for t in self.targets if int(t.get("signup_start_at") or 0)]
-            if known_opens and min(known_opens) > int(deadline * 1000) + 5000:
-                need_min = int((min(known_opens) - time.time() * 1000) / 60000) + 3
-                logger.warning(f"开抢时间 {fmt_cn(min(known_opens))} 晚于 max_minutes={self.cfg.get('max_minutes')} 的截止时间"
-                               f"（{fmt_cn(int(deadline * 1000))}），任务会在开抢前结束；"
-                               f"无人值守请把 max_minutes 调到 ≥ {need_min} 分钟")
+            if known_opens:
+                deadline = self._extend_deadline_for_open(deadline, min(known_opens))
             final_synced = False
             while time.time() < deadline and self.success_count < int(self.cfg.get("max_success", 1)) and not self._stop:
                 now_ms = self.api.server_now_ms()
@@ -960,6 +972,10 @@ class CygoHunter:
                     self.burst(deadline, list(self.targets))
                     time.sleep(self.risk_guard.jitter_sec(min(status_delay, 3.0)))
                     continue
+                # 开抢时间可能在等待期间才被后端公布：每次拿到已知开抢时间都重新校准截止时间
+                known_opens = [oa for t, oa in upcoming if int(t.get("signup_start_at") or 0)]
+                if known_opens:
+                    deadline = self._extend_deadline_for_open(deadline, min(known_opens))
                 next_open = min(oa for _, oa in upcoming)
                 diff_ms = next_open - now_ms - int(self.cfg.get("lead_ms", 0))
                 if diff_ms > 60000:

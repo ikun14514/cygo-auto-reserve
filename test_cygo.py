@@ -655,6 +655,16 @@ def test_request_pacing():
         assert all(lo <= v <= hi for v in vals), (remain, min(vals), max(vals))
     # 修复前数天等待：30s 固定周期 × (1 次 /time + 2 场次 open-time) ≈ 360 次/小时；
     # 修复后 2 天等待（>1h 档 600s、单次 open-time 缓存）约 300 次 / 2 天。
+    # 3b. 定时模式截止时间自动延长：max_minutes 从开抢时刻起算
+    now = time.time()
+    open_ms = int((now + 2 * 86400) * 1000)
+    base_deadline = now + 30 * 60
+    ext = h._extend_deadline_for_open(base_deadline, open_ms)
+    assert abs(ext - (open_ms / 1000.0 + 30 * 60 + 20.0)) < 1e-6, ext
+    # 截止时间本来就晚于「开抢 + max_minutes」时不变
+    later = open_ms / 1000.0 + 3600
+    assert h._extend_deadline_for_open(later, open_ms) == later
+    assert h._extend_deadline_for_open(base_deadline, 0) == base_deadline
     print("[PASS] test_request_pacing")
 
 
