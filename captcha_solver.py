@@ -218,24 +218,59 @@ def detect_slider_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
 def simulate_drag_trajectory(start_x: float, start_y: float, delta_x: float,
                              steps: int = 28, duration: float = 0.62) -> list[tuple[float, float, int]]:
     """
-    参考 CapchaBot 的 mousedown -> ~500ms -> mousemove -> mouseup 节奏，
-    生成带缓入缓出与细微纵向抖动的拟人轨迹（用于驱动真实 UI 组件时）。
-    返回 [(x, y, delay_ms), ...]（首元素为按下点）。
+    生成拟人拖拽轨迹：返回 [(x, y, delay_ms), ...]（首元素为按下点）。
+
+    参考 CapchaBot 的 mousedown → 停顿 ~500ms → mousemove → mouseup 节奏，
+    并吸收看雪《[原创]验证码风控轨迹详解》的轨迹构造思路：
+      1. 三次贝塞尔曲线（多点控制，带轻微纵向偏移）替代简单缓动；
+      2. easeInOutSine 时间映射，实现低速起步 → 中段加速 → 末端减速；
+      3. 到达目标后加入少量越界回拉（对应文中 cbb 终点回摆）与松手前 [-] 抖动。
+    注：小程序纯 HTTP 协议 verify 只校验 sess/ans/PoW（已实测 errorCode=0），
+    轨迹仅用于 CDP/真实 UI 自动化或带 TDC 行为采集的 Web 场景。
     """
     rng = random.Random()
+    sign = 1.0 if delta_x >= 0 else -1.0
+    dist = abs(delta_x)
     pause_ms = rng.randint(420, 560)
     out = [(start_x, start_y, pause_ms)]
-    for i in range(1, steps + 1):
-        t = i / steps
-        # ease-in-out + 末端微回调，模拟人手减速
-        eased = t * t * (3 - 2 * t)
-        if t > 0.85:
-            eased -= 0.012 * math.sin((t - 0.85) / 0.15 * math.pi)
-        x = start_x + delta_x * eased + rng.uniform(-0.6, 0.6)
-        y = start_y + rng.uniform(-0.8, 0.8)
-        delay = max(8, int(duration * 1000 / steps * rng.uniform(0.7, 1.4)))
+
+    # 三点控制：起终点 + 两个带波动的控制点，纵向偏移随距离自适应
+    dev = min(9.0, max(2.0, dist * 0.06))
+    p0x, p0y = start_x, start_y
+    p3x, p3y = start_x + delta_x, start_y
+    p1x = start_x + delta_x * rng.uniform(0.18, 0.34)
+    p1y = start_y + rng.uniform(-dev, dev)
+    p2x = start_x + delta_x * rng.uniform(0.66, 0.84)
+    p2y = start_y + rng.uniform(-dev, dev)
+
+    def bezier(u: float):
+        v = 1.0 - u
+        x = v * v * v * p0x + 3 * v * v * u * p1x + 3 * v * u * u * p2x + u * u * u * p3x
+        y = v * v * v * p0y + 3 * v * v * u * p1y + 3 * v * u * u * p2y + u * u * u * p3y
+        return x, y
+
+    def ease_in_out_sine(t: float) -> float:
+        return -(math.cos(math.pi * t) - 1.0) / 2.0
+
+    n = max(12, steps - 4)  # 预留终点回摆/抖动步
+    for i in range(1, n + 1):
+        u = ease_in_out_sine(i / n)
+        x, y = bezier(u)
+        x += rng.uniform(-0.5, 0.5)
+        y += rng.uniform(-0.7, 0.7)
+        delay = max(8, int(duration * 1000 / n * rng.uniform(0.7, 1.4)))
         out.append((x, y, delay))
-    out.append((start_x + delta_x, start_y, rng.randint(40, 90)))
+
+    # 终点越界回摆（cbb 思路：先略微越过再回拉）与松手前微抖（[-1,-0.5,-1] 思路）
+    target_x = start_x + delta_x
+    overshoot = sign * rng.uniform(2.5, 6.0)
+    settle = [
+        (target_x + overshoot, start_y + rng.uniform(-0.6, 0.6), rng.randint(18, 32)),
+        (target_x + overshoot * 0.45 - sign * 0.8, start_y + rng.uniform(-0.5, 0.5), rng.randint(16, 28)),
+        (target_x - sign * 0.8, start_y + rng.uniform(-0.4, 0.4), rng.randint(16, 28)),
+        (target_x, start_y, rng.randint(45, 90)),
+    ]
+    out.extend(settle)
     return out
 
 

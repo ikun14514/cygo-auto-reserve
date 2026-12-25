@@ -426,7 +426,9 @@ def test_captcha_solver():
         assert ans["confidence"] >= 0.6, f"{name}: 置信度偏低 {ans}"
 
     traj = cs.simulate_drag_trajectory(50, 205, 430)
-    assert len(traj) >= 20 and abs(traj[-1][0] - 480) < 2
+    xs = [p[0] for p in traj]
+    assert len(traj) >= 25 and abs(traj[-1][0] - 480) < 1e-6 and abs(traj[-1][1] - 205) < 1e-6
+    assert max(xs) > 480  # 终点越界回摆（贝塞尔 + cbb 思路）
     assert cs.solve_pow("1ceb078ca0cefd5#", "09ca446775157ee939ba965fac4aa0e8") == "88181"
 
     # Sakura 兼容协议本地闭环

@@ -105,7 +105,9 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
    - `2408` 图标点选：`instruction = "请依次点击："` + `ins_elem_cfg`（精灵图内 3 个目标图标）+ `bg_elem_cfg.click_cfg`。
 2. `GET <domain + img_url / sprite_url>` 下载背景图与精灵图。
 3. **自动识别**（`captcha_solver.py`，不依赖训练，参考 4 个开源项目思路）：
-   - **滑块（2402，CapchaBot 思路）**：从精灵图裁出拼图块，多组内边距对背景图做 NCC，并叠加白描边对齐分消除多缺口歧义；`move_factor=[1,0]` 固定 y，`track_limit` 约束 x。`simulate_drag_trajectory()` 提供拟人拖拽轨迹（按下停顿 ~500ms + 缓入缓出微抖动）。
+   - **滑块（2402，CapchaBot 思路）**：从精灵图裁出拼图块，多组内边距对背景图做 NCC，并叠加白描边对齐分消除多缺口歧义；`move_factor=[1,0]` 固定 y，`track_limit` 约束 x。`simulate_drag_trajectory()` 提供拟人拖拽轨迹：参考看雪《[原创]验证码风控轨迹详解》的贝塞尔曲线 + easeInOutSine 加减速 + 终点越界回摆（cbb）+ 松手前微抖（`[-1, -0.5, -1]`），并保留 CapchaBot 的按下 ~500ms 停顿与 ~50ms 松手节奏。
+     - 取舍说明：小程序原生插件的 `cap_union_new_verify` 只校验 `sess` / `ans` / PoW（已线上实测 `errorCode=0` 多次拿票），不提交鼠标轨迹，因此轨迹生成不影响本工具主链路成绩；它用于 CDP/真实 UI 自动化及带 TDC 行为采集的 Web 场景。
+     - 参考帖子中的 `ddddocr.slide_match` 与网页缩放系数（`distance/1.97-30`）属于 Web 版 TCaptcha 适配，本项目的背景图/精灵图模板匹配直接输出原图坐标，不需要缩放换算。
    - **文字点选（2404，captcha_detection 两阶段思路）**：HSV 暖色掩膜 + 形态学合并定位汉字块 → 二值掩膜裁剪送 `ddddocr` 识别（多尺度/多票）→ 与指令文字做最优一一分配。
   - **图标点选（2408）**：精灵图取目标图标墨迹模板，对背景暗度图做粗到细的多尺度 + 多角度（±24°）FFT 归一化互相关（NCC）搜索，取局部峰值聚类后最优一一分配。该方案不依赖背景分割，照片含暗色干扰（如猫、阴影）时仍稳定（置信度 0.90+）。
   - **最优分配与置信度（Text_select_captcha 思路）**：`optimal_assignment()` 对目标×候选相似度矩阵穷举最优排列（>6 退化贪心），输出 `margin` 作为拒识依据；匹配低于阈值时直接返回失败转人工，避免乱点。
