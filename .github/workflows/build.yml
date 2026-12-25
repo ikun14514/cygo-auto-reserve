@@ -42,10 +42,7 @@ jobs:
             arch: x86_64
             artifact: cygo-reserve-linux-x86_64
             bin: dist/cygo-reserve
-          - os: macos-15-intel
-            arch: x86_64
-            artifact: cygo-reserve-macos-x86_64
-            bin: dist/cygo-reserve
+          # Intel Mac 可按需追加：{ os: macos-15-intel, arch: x86_64, artifact: cygo-reserve-macos-x86_64, bin: dist/cygo-reserve }
           - os: macos-15
             arch: arm64
             artifact: cygo-reserve-macos-arm64
