@@ -1,0 +1,45 @@
+{
+  "state": 1,
+  "ticket": "",
+  "capclass": "1",
+  "subcapclass": "2404",
+  "src_1": "cap_union_new_show",
+  "src_2": "template/new_placeholder.html",
+  "src_3": "template/new_slide_placeholder.html",
+  "sess": "s0E89jmgW6u_UoPmfDDyzssWzkTeVDX_WUbqul-e9zlKY9pxgTLNwLQ7ms_24H3GmDVn7nqBXi7uPIPK8O7M2T7j_Zd6cCAugkKy_Cwix2k-UrTC7IiZ2x0t050Pt1qHz2UIFXDgzQoKlkt6DLCd4BthLK4neroAU2JjLGysgiNlzSKGzAVu8dai0UVF2BL4PnRZisPb7K8Krl0wQMZ2dnkShsct0dn1HYjQL8cfYO9lM3z0cKPqqHb-gLT1-5M2GcMUilfvOl_x0q68k7F7Qbi9xCvcjOPbUAF-aSTb4zHS1_vds8WLdWj4Uv7Ww8SoN-3ROzngLgb3-avfskxJnL9Ikslbdp2h8JWvRG-w9kKJTM-dqi1SZyhvShDR__edQ8eE3UDAmmlk_KORXBpEE3IXpwQux9ajX5r-jHIno8IWcyl2MBXdmkoA**",
+  "randstr": "",
+  "sid": "1901795926169899008",
+  "log_js": "",
+  "data": {
+    "comm_captcha_cfg": {
+      "tdc_path": "/tdc.js?app_data=1901795926169899008&t=14045689",
+      "feedback_url": "https://support.qq.com/products/304457",
+      "pow_cfg": {
+        "prefix": "c0e16c5e9ba10526#",
+        "md5": "3506c5f19a9fb43dfd9efb672d08241c"
+      }
+    },
+    "dyn_show_info": {
+      "lang": "zh-cn",
+      "instruction": "请依次点击：倍 薄 安 ",
+      "bg_elem_cfg": {
+        "size_2d": [
+          672,
+          480
+        ],
+        "click_cfg": {
+          "mark_style": "inc_number",
+          "data_type": [
+            "DynAnswerType_POS"
+          ]
+        },
+        "img_url": "/cap_union_new_getcapbysig?img_index=1&image=0264090000f1c72500000015e5a7d21427ca&sess=s0szt9qBEQlyjbnsGVY5uDkAtBZ2K-oWpqtpf6abXd4nnpMlGJUbr8zsILzvlCmqfUyw5MX70QFkcS-W1AlkLQ6iFQCuCoX0p23lB1Wozx6nO-WsXLzLbhjNgYGvndB9FztztX5Pq9XxOASx-CVbfTxEYujKb1Hi1d7PI93EosNBrEwPdB60y-KW3oCpRV1bIYBijhWRum3i4iwj73xBQ5VnJE9bnNnMBFgxTFLIr_80x4HxiphfGX4DFhhXXOeye3MhE_riNYqNzusC1ybBztQx9aSHPIeRWoU8ET0yK4k6a56pBk0IUJh3WKeDg6bVe0TkGkJiK-DbZJEXgS1_GTaeWibJXp-oONgYmdf0O8AvutBLd0bl9ipKm3ZU8aWO5WowZ51z4KduNbRwMRW0iHwgKGOQLWS2bXhKaaIzFPDTcCiP9HjlCirQ**"
+      },
+      "verify_trigger_cfg": {
+        "verify_icon": true
+      },
+      "color_scheme": "#0057d4"
+    }
+  },
+  "uip": "161.114.15.243"
+}

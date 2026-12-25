@@ -1,0 +1,59 @@
+{
+  "state": 1,
+  "ticket": "",
+  "capclass": "1",
+  "subcapclass": "2408",
+  "src_1": "cap_union_new_show",
+  "src_2": "template/new_placeholder.html",
+  "src_3": "template/new_slide_placeholder.html",
+  "sess": "s06NFzB3Cukq2EgDI1Gz-MN7VlByFFKwRMjJz1V9qOsiYrC7TwqbfWfeUQXzrf4g25IOSfbhVTJ7W6PRKoPGwjk26wJiuNfGofmmYAFtiKUbCieA5OMDq2SYVjdDk786GWOSDzWFo4FFQ08m3gDasKzvR5myCq23VLzHrMEzHQ47f9Nul3na09wwny0c_9YatZU2zF9kZy4_KRKcbYVtt2rZDPvCEhLlwhyEJVxOXiuzQh6Hc0GtFLhrZ1JrCpkBkus_j0TPUqot3BhhHnYR_NG99MiuTeh5ackJHSmHKPYQSHydA2fNXMiwxGedsa5w-wKYjQQltjrhtrzq_5Y8vojpxC53MG_HPHdgN09LnLZU46d9rjLnza7BIApxmsfvtYTlByzGnYEgGMh92gWE0qswYiAqi_S6lKPz1sgJ2k82WZJhRpXaxQEA**",
+  "randstr": "",
+  "sid": "1901795177067225088",
+  "log_js": "",
+  "data": {
+    "comm_captcha_cfg": {
+      "tdc_path": "/tdc.js?app_data=1901795177067225088&t=581102177",
+      "feedback_url": "https://support.qq.com/products/304457",
+      "pow_cfg": {
+        "prefix": "56ea99c9ac843224#",
+        "md5": "0ee079c42bee9f54d6b01936fa646488"
+      }
+    },
+    "dyn_show_info": {
+      "lang": "zh-cn",
+      "instruction": "请依次点击：",
+      "bg_elem_cfg": {
+        "size_2d": [
+          672,
+          480
+        ],
+        "click_cfg": {
+          "mark_style": "inc_number",
+          "data_type": [
+            "DynAnswerType_POS"
+          ]
+        },
+        "img_url": "/cap_union_new_getcapbysig?img_index=1&image=02680900005f7f0300000015e5a0cc1427ef&sess=s0WcjfpaHZLL3JGRtN_yjbJ4ISE78mwkNtfGzTEQWl1Wbp9We7z3F25ZVsB0vOwujfsJBXPMsBjVZf4b_Jz6NrNA73yK1s5XEV-2-ZecJZzvtr30bO_yRFOVidcn0h7vgg7evtQgHaUeVmYw7hCJDg9e43qnX5mYtZ51QPTaI3z-nUBSNqWf6-I069eYXVs6HmSlsa9kx_eI7V1iHroTwrad5gv-LE-te1msLbqahGR6nZ6maObEWQPKexjARf6b7eXlXA7pLe4fSGUsgZYKhrIfpOqwg3TZEYF_o11yIyLRXXqeowT7_V3j4ie6QKJm-ir_F2pSLDD1tL0SZBV-i7bldlkphWxtLz0GV-_WhEwDAguSNMWu3c8ULQ7z3j-uaiErDjyPxWC05gKLlJSfq2FTqGswBUvMKuEJSj0hfCUnRVUeozsNIABA**"
+      },
+      "sprite_url": "/cap_union_new_getcapbysig?img_index=0&image=02680900005f7f0300000015e5a0cc1427ef&sess=s0WcjfpaHZLL3JGRtN_yjbJ4ISE78mwkNtfGzTEQWl1Wbp9We7z3F25ZVsB0vOwujfsJBXPMsBjVZf4b_Jz6NrNA73yK1s5XEV-2-ZecJZzvtr30bO_yRFOVidcn0h7vgg7evtQgHaUeVmYw7hCJDg9e43qnX5mYtZ51QPTaI3z-nUBSNqWf6-I069eYXVs6HmSlsa9kx_eI7V1iHroTwrad5gv-LE-te1msLbqahGR6nZ6maObEWQPKexjARf6b7eXlXA7pLe4fSGUsgZYKhrIfpOqwg3TZEYF_o11yIyLRXXqeowT7_V3j4ie6QKJm-ir_F2pSLDD1tL0SZBV-i7bldlkphWxtLz0GV-_WhEwDAguSNMWu3c8ULQ7z3j-uaiErDjyPxWC05gKLlJSfq2FTqGswBUvMKuEJSj0hfCUnRVUeozsNIABA**",
+      "verify_trigger_cfg": {
+        "verify_icon": true
+      },
+      "color_scheme": "#0057d4",
+      "ins_elem_cfg": [
+        {
+          "id": 1,
+          "sprite_pos": [
+            0,
+            0
+          ],
+          "size_2d": [
+            170,
+            50
+          ]
+        }
+      ]
+    }
+  },
+  "uip": "161.114.15.243"
+}

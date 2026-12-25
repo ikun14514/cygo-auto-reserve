@@ -393,7 +393,7 @@ def wizard_loop_params(cfg: dict):
         cfg["slowdown_sec"] = ask_float("触发降速后休眠秒数（BHYG 思路为 5s）", cfg.get("slowdown_sec", 5.0), 1.0)
 
     cap_choices = [
-        Choice("auto - 自动识别缺口并提交（CapchaBot 模板匹配思路，失败自动转人工）", data="auto"),
+        Choice("auto - 自动识别滑块拼图 / 文字点选 / 图标点选并提交（失败自动转人工）", data="auto"),
         Choice("cdp - 唤起小程序原生验证码弹窗，本人滑动后自动回传 ticket", data="cdp"),
         Choice("relay - Sakura 式扫码/链接协同，手机完成后回传 ticket", data="relay"),
         Choice("manual - 暂停并在终端提示输入 ticket", data="manual"),
@@ -1049,7 +1049,7 @@ def print_banner():
     logger.warning("提示：")
     logger.warning("1. 本工具仅供本人账号自动化预约使用，请遵守活动规则与平台协议。")
     logger.warning("2. status_delay 直接影响风控概率，小程序原生轮询间隔为 3s，切勿盲目调小。")
-    logger.warning("3. 人机验证（40913）：auto 模式基于 CapchaBot 模板匹配自动识别缺口，失败自动转 cdp/扫码/手输；点选等非常规验证码由本人完成。")
+    logger.warning("3. 人机验证（40913）：auto 模式支持滑块拼图、文字点选、图标点选自动识别（低置信度不乱点），失败自动转 cdp/扫码/手输。")
     logger.warning("4. 登录支持：微信一键登录（CDP wx.login 静默）/ 短信验证码登录（脱离开发者工具）/ 本地凭据；服务端未提供扫码登录端点。")
 
 

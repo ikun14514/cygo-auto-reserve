@@ -69,6 +69,7 @@ jobs:
             --collect-all noneprompt --collect-all prompt_toolkit `
             --hidden-import websocket --hidden-import numpy `
             --hidden-import PIL.Image --hidden-import qrcode `
+            --collect-all ddddocr --collect-all onnxruntime `
             main.py
           Copy-Item "${{ matrix.bin }}" "${{ matrix.artifact }}"
       - name: Build binary (Linux/macOS)
@@ -80,6 +81,7 @@ jobs:
             --collect-all noneprompt --collect-all prompt_toolkit \
             --hidden-import websocket --hidden-import numpy \
             --hidden-import PIL.Image --hidden-import qrcode \
+            --collect-all ddddocr --collect-all onnxruntime \
             main.py
           cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
           chmod +x "${{ matrix.artifact }}"

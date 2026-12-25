@@ -473,6 +473,58 @@ def test_captcha_solver():
 
     solver = cs.TencentCaptchaSolver("194145138", session=FakeSession())
     assert solver.solve(max_rounds=1) == "t-mock-ok"
+
+    # 最优一一分配（Text_select_captcha 思路）：避免贪心陷入局部最优
+    perm, score, margin = cs.optimal_assignment([[0.9, 0.8], [0.85, 0.1]])
+    assert perm == [1, 0] and abs(score - 1.65) < 1e-6 and margin > 0
+
+    # 2404 文字点选：倍 薄 安 -> 按指令顺序给出三个中心坐标
+    d4 = _json.loads((ev / "click2404.json").read_text(encoding="utf-8"))
+    r4 = cs.detect_text_click_answer(d4["data"]["dyn_show_info"],
+                                     (ev / "click2404_bg.png").read_bytes())
+    assert r4 and r4["targets"] == ["倍", "薄", "安"], r4
+    pts4 = [a["data"] for a in r4["answers"]]
+    exp4 = ["249,52", "150,354", "350,54"]
+    for got, exp in zip(pts4, exp4):
+        gx, gy = (int(v) for v in got.split(","))
+        ex, ey = (int(v) for v in exp.split(","))
+        assert abs(gx - ex) <= 8 and abs(gy - ey) <= 8, (pts4, exp4)
+    assert [a["elem_id"] for a in r4["answers"]] == [1, 2, 3]
+
+    # 2408 图标点选：1 / 5 / 柱状图 -> 按精灵图顺序返回背景图标中心
+    d8 = _json.loads((ev / "click2408.json").read_text(encoding="utf-8"))
+    r8 = cs.detect_icon_click_answer(d8["data"]["dyn_show_info"],
+                                     (ev / "click2408_bg.png").read_bytes(),
+                                     (ev / "click2408_sprite.png").read_bytes())
+    assert r8 and r8["confidence"] >= 0.62, r8
+    pts8 = [a["data"] for a in r8["answers"]]
+    exp8 = ["279,42", "199,119", "199,359"]
+    for got, exp in zip(pts8, exp8):
+        gx, gy = (int(v) for v in got.split(","))
+        ex, ey = (int(v) for v in exp.split(","))
+        assert abs(gx - ex) <= 8 and abs(gy - ey) <= 8, (pts8, exp8)
+
+    # 点选完整求解链路（FakeSession）
+    class FakeClickSession(FakeSession):
+        def __init__(self):
+            self.bg = (ev / "click2404_bg.png").read_bytes()
+            self.posted = None
+        def get(self, url, **kw):
+            if "prehandle" in url:
+                return FakeResp("(" + _json.dumps(d4) + ")")
+            if "img_index=1" in url:
+                return FakeResp(content=self.bg)
+            return FakeResp(status_code=404)
+        def post(self, url, data=None, **kw):
+            items = _json.loads(data["ans"])
+            self.posted = items
+            assert [x["elem_id"] for x in items] == [1, 2, 3]
+            return FakeResp(_json.dumps({"errorCode": "0", "ticket": "t-click-ok", "randstr": "@R"}))
+
+    fcs = FakeClickSession()
+    solver2 = cs.TencentCaptchaSolver("194145138", session=fcs)
+    assert solver2.solve(max_rounds=1) == "t-click-ok"
+    assert fcs.posted and all(x["type"] == "DynAnswerType_POS" for x in fcs.posted)
     print("[PASS] test_captcha_solver")
 
 

@@ -35,6 +35,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
 import requests
 
 CAPTCHA_DOMAIN = "https://turing.captcha.qcloud.com"
@@ -247,6 +248,290 @@ def solve_pow(prefix: str, target_md5: str, max_try: int = 300000) -> str | None
     return None
 
 
+# ---------------- 点选验证码（参考 AaronJny/captcha_detection：先定位候选字形，再与目标字形比对） ----------------
+# captcha_detection 的思路是「目标检测切出候选字形 → 与标签字形比对（孪生网络/相似度）→ 按顺序输出坐标」。
+# 这里针对腾讯点选验证码（subcapclass 2404 文字点选 / 2408 图标点选）做了无训练模型实现：
+#   - 2404：HSV 颜色/形态学切出暖色汉字块 → 二值掩膜送 ddddocr 识别 → 与指令文字比对；
+#   - 2408：精灵图切出目标图标 → 与背景暗色图标做多角度 Dice 形状相似度比对。
+
+_OCR_ENGINE = None
+_OCR_TRIED = False
+
+
+def _get_ocr(logger=None):
+    """惰性加载 ddddocr（仅文字点选需要）；不可用时返回 None 并降级人工。"""
+    global _OCR_ENGINE, _OCR_TRIED
+    if _OCR_TRIED:
+        return _OCR_ENGINE
+    _OCR_TRIED = True
+    try:
+        os.environ.setdefault("ORT_LOGGING_LEVEL", "3")
+        import PIL.Image as _PILImage
+        if not hasattr(_PILImage, "ANTIALIAS"):  # Pillow>=10 兼容 ddddocr 1.0.x
+            _PILImage.ANTIALIAS = _PILImage.LANCZOS
+        import ddddocr
+        _OCR_ENGINE = ddddocr.DdddOcr(use_gpu=False)
+    except Exception as e:
+        if logger:
+            logger.warning(f"ddddocr 不可用，文字点选将降级人工处理：{e}")
+        _OCR_ENGINE = None
+    return _OCR_ENGINE
+
+
+def parse_click_targets(dyn: dict) -> list[str]:
+    """从 instruction 解析需要依次点击的目标字符，如 '请依次点击：倍 薄 安 ' -> ['倍','薄','安']。"""
+    instr = str(dyn.get("instruction") or "")
+    for sep in ("：", ":"):
+        if sep in instr:
+            instr = instr.split(sep, 1)[1]
+            break
+    return [c for c in re.split(r"\s+", instr.strip()) if c]
+
+
+def optimal_assignment(sim):
+    """
+    参考 Text_select_captcha/src/assign.py：
+    N×M 相似度矩阵求最优一一匹配（目标数 ≤6 时穷举排列，否则贪心）。
+    返回 (perm, score, margin)：perm[i] 为第 i 个目标匹配到的候选列（-1 表示未匹配），
+    margin 为分配方案中每个目标 top1-top2 分差的均值，可作为低置信拒识依据。
+    """
+    import itertools
+    n = len(sim)
+    m = len(sim[0]) if n else 0
+    if n == 0 or m == 0:
+        return [-1] * n, 0.0, 0.0
+    if max(n, m) > 6:
+        work = np.array(sim, dtype=np.float64)
+        perm = [-1] * n
+        for _ in range(min(n, m)):
+            i, j = divmod(int(np.argmax(work)), m)
+            perm[i] = j
+            work[i, :] = -np.inf
+            work[:, j] = -np.inf
+    elif n <= m:
+        perm = list(max(itertools.permutations(range(m), n),
+                        key=lambda p: sum(sim[i][p[i]] for i in range(n))))
+    else:
+        rows = max(itertools.permutations(range(n), m),
+                   key=lambda p: sum(sim[p[j]][j] for j in range(m)))
+        perm = [-1] * n
+        for j, i in enumerate(rows):
+            perm[i] = j
+    score = sum(sim[i][perm[i]] for i in range(n) if perm[i] >= 0)
+    margins = []
+    for i, j in enumerate(perm):
+        if j < 0:
+            continue
+        row = sorted(sim[i], reverse=True)
+        if len(row) >= 2:
+            margins.append(row[0] - row[1])
+    return perm, float(score), float(np.mean(margins)) if margins else 0.0
+
+
+def _segment_blobs(img, th: int, k: int, min_area: int):
+    """按暗色笔画阈值 + 膨胀求连通域，返回 [(x, y, w, h), ...]（去膨胀偏移后的紧致框）。"""
+    import cv2
+    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if img.shape[2] == 3 else img[:, :, 0]
+    m = (g < th).astype(np.uint8) * 255
+    m = cv2.dilate(m, np.ones((k, k), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    out = []
+    for i in range(1, n):
+        x, y, w, h, a = (int(v) for v in stats[i])
+        if a >= min_area:
+            out.append((x + k // 2, y + k // 2, max(1, w - k), max(1, h - k)))
+    return out
+
+
+def _tight_dark_mask(img, box, th: int):
+    import cv2
+    x, y, w, h = box
+    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    reg = (g[y:y + h, x:x + w] < th).astype(np.uint8) * 255
+    ys, xs = np.where(reg > 0)
+    if len(xs) == 0:
+        return None
+    return reg[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _shape_similarity(tmask, cmask) -> float:
+    """目标图标与候选图标的形状相似度：对候选做多角度旋转后缩放到目标尺寸，取 Dice 最大值。"""
+    import cv2
+    best = 0.0
+    tt = (tmask > 0).astype(np.float32)
+    target_h, target_w = tmask.shape[:2]
+    for ang in range(-30, 31, 6):
+        h, w = cmask.shape[:2]
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
+        cos, sin = abs(M[0, 0]), abs(M[0, 1])
+        nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+        M[0, 2] += nw / 2 - w / 2
+        M[1, 2] += nh / 2 - h / 2
+        r = cv2.warpAffine(cmask, M, (max(1, nw), max(1, nh)), borderValue=0)
+        ys, xs = np.where(r > 0)
+        if len(xs) == 0:
+            continue
+        r = r[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        rr = cv2.resize(r, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        inter = float((rr * tt).sum())
+        score = 2 * inter / (float(rr.sum()) + float(tt.sum()) + 1e-6)
+        if score > best:
+            best = score
+    return best
+
+
+def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
+                             min_score: float = 0.62) -> dict | None:
+    """2408 图标点选：精灵图切出 N 个目标图标，在背景中按形状相似度找对应图标并给点击坐标。"""
+    import cv2
+    sprite = _load_image(sprite_bytes)
+    bg = _load_image(bg_bytes)
+    ins = dyn.get("ins_elem_cfg") or []
+    if not ins:
+        return None
+    sx, sy = ins[0].get("sprite_pos") or [0, 0]
+    sw, sh = ins[0].get("size_2d") or [sprite.shape[1], sprite.shape[0]]
+    roi = sprite[sy:sy + sh, sx:sx + sw]
+    t_boxes = _segment_blobs(roi, th=120, k=3, min_area=60)
+    if not t_boxes:
+        return None
+    t_boxes.sort(key=lambda b: b[0])  # 从左到右即点击顺序
+
+    bh, bw = bg.shape[:2]
+    c_boxes = [b for b in _segment_blobs(bg, th=90, k=9, min_area=150)
+               if 0.035 * bw <= b[2] <= 0.32 * bw and 0.05 * bh <= b[3] <= 0.32 * bh]
+    if len(c_boxes) < len(t_boxes):
+        return None
+    t_masks = []
+    for b in t_boxes:
+        m = _tight_dark_mask(roi, b, 120)
+        if m is not None:
+            t_masks.append(m)
+    if len(t_masks) != len(t_boxes):
+        return None
+    c_masks = [_tight_dark_mask(bg, b, 90) for b in c_boxes]
+    sim = [[0.0] * len(c_boxes) for _ in t_masks]
+    for ti, tm in enumerate(t_masks):
+        for ci, cm in enumerate(c_masks):
+            if cm is not None:
+                sim[ti][ci] = _shape_similarity(tm, cm)
+    perm, _, margin = optimal_assignment(sim)
+    answers = []
+    chosen_scores = []
+    for ti, ci in enumerate(perm):
+        if ci < 0 or sim[ti][ci] < min_score:
+            return None
+        chosen_scores.append(round(sim[ti][ci], 3))
+        x, y, w, h = c_boxes[ci]
+        answers.append({
+            "elem_id": ti + 1,
+            "type": "DynAnswerType_POS",
+            "data": f"{int(x + w // 2)},{int(y + h // 2)}",
+        })
+    return {"kind": "icon_click", "answers": answers,
+            "confidence": round(min(chosen_scores), 3),
+            "margin": round(margin, 3), "scores": chosen_scores}
+
+
+def _warm_glyph_boxes(img):
+    """HSV 提取暖色（黄/橙）文字掩膜并用形态学合并同一字的笔画，返回候选框与合并后掩膜。"""
+    import cv2
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    mask = ((h > 8) & (h < 40) & (s > 55) & (v > 140)).astype(np.uint8) * 255
+    m = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+    H, W = img.shape[:2]
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    boxes = []
+    for i in range(1, n):
+        x, y, w, hh, a = (int(t) for t in stats[i])
+        if a < 0.004 * W * H:
+            continue
+        if not (0.055 * W <= w <= 0.30 * W and 0.055 * H <= hh <= 0.30 * H):
+            continue
+        if not (0.45 <= w / max(1, hh) <= 2.4):
+            continue
+        boxes.append((max(0, x - 2), max(0, y - 2), min(W - x + 2, w + 4), min(H - y + 2, hh + 4)))
+    return mask, boxes
+
+
+def _ocr_glyph(ocr, img, mask, box) -> list[str]:
+    """对候选字形框做多尺度二值化裁剪并 OCR，返回按出现顺序的识别结果列表。"""
+    import cv2
+    x, y, w, h = box
+    sub = mask[y:y + h, x:x + w]
+    out = []
+    variants = []
+    for scale in (1.0, 1.5):
+        img_out = 255 - np.where(sub > 0, 255, 0).astype(np.uint8)
+        if scale != 1.0:
+            img_out = cv2.resize(img_out, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        img_out = cv2.copyMakeBorder(img_out, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        ok, buf = cv2.imencode(".png", img_out)
+        if ok:
+            variants.append(buf.tobytes())
+    # 彩色原图裁剪作为补充票
+    try:
+        from PIL import Image as _PILImage
+        b = io.BytesIO()
+        _PILImage.fromarray(img[y:y + h, x:x + w]).save(b, format="PNG")
+        variants.append(b.getvalue())
+    except Exception:
+        pass
+    for data in variants:
+        try:
+            t = str(ocr.classification(data) or "").strip()
+            if t:
+                out.append(t)
+        except Exception:
+            continue
+    return out
+
+
+def detect_text_click_answer(dyn: dict, bg_bytes: bytes, logger=None) -> dict | None:
+    """2404 文字点选：切出暖色汉字块 → ddddocr 识别 → 按指令顺序匹配输出点击坐标。"""
+    targets = parse_click_targets(dyn)
+    if not targets:
+        return None
+    ocr = _get_ocr(logger)
+    if ocr is None:
+        return None
+    bg = _load_image(bg_bytes)
+    mask, boxes = _warm_glyph_boxes(bg)
+    if len(boxes) < len(targets):
+        return None
+    readings = [{"box": box, "raw": _ocr_glyph(ocr, bg, mask, box)} for box in boxes]
+    # 相似度矩阵：某候选字在多个识别变体中被判为目标字则得满分，部分命中给低分
+    sim = []
+    for ch in targets:
+        row = []
+        for r in readings:
+            raw = r["raw"]
+            if any(t == ch for t in raw):
+                row.append(1.0)
+            elif raw and any(ch in t or (len(t) == 1 and len(ch) == 1 and ch != t) for t in raw):
+                row.append(0.2)
+            else:
+                row.append(0.0)
+        sim.append(row)
+    perm, _, margin = optimal_assignment(sim)
+    answers = []
+    chosen_scores = []
+    for idx, bi in enumerate(perm):
+        if bi < 0 or sim[idx][bi] < 0.99:
+            return None
+        chosen_scores.append(1.0)
+        x, y, w, h = boxes[bi]
+        answers.append({
+            "elem_id": idx + 1,
+            "type": "DynAnswerType_POS",
+            "data": f"{int(x + w // 2)},{int(y + h // 2)}",
+        })
+    return {"kind": "text_click", "answers": answers, "targets": targets,
+            "readings": [{"box": r["box"], "raw": r["raw"]} for r in readings],
+            "margin": round(margin, 3), "confidence": 1.0}
+
+
 class TencentCaptchaSolver:
     """腾讯滑块自动求解器：预处置 → 下载图片 → 模板匹配 → 提交验证 → 返回 ticket。"""
 
@@ -282,12 +567,13 @@ class TencentCaptchaSolver:
             self._log("warning", f"captcha prehandle 异常：{e}")
             return None
 
-    def verify_answer(self, sess: str, answer: dict) -> dict | None:
+    def verify_answer(self, sess: str, answer: dict | list[dict]) -> dict | None:
+        items = answer if isinstance(answer, list) else [answer]
         ans = json.dumps([{
-            "elem_id": answer["elem_id"],
-            "type": answer["type"],
-            "data": answer["data"],
-        }], separators=(",", ":"))
+            "elem_id": a["elem_id"],
+            "type": a["type"],
+            "data": a["data"],
+        } for a in items], separators=(",", ":"))
         try:
             r = self.session.post(VERIFY_URL, data={"sess": sess, "ans": ans},
                                   headers={**self.headers, "content-type": "application/x-www-form-urlencoded"},
@@ -301,8 +587,8 @@ class TencentCaptchaSolver:
 
     def solve(self, max_rounds: int = 3, on_unsupported=None) -> str | None:
         """
-        尝试自动完成滑块，返回 ticket；失败返回 None。
-        on_unsupported(d, dyn) 可选回调：当返回非滑块（如文字点选）时调用，用于转人工协同。
+        尝试自动完成腾讯验证码（滑块 / 文字点选 / 图标点选），返回 ticket；失败返回 None。
+        on_unsupported(d, dyn) 可选回调：当遇到无法自动处理的类型时调用，用于转人工协同。
         """
         for i in range(1, max_rounds + 1):
             d = self.prehandle()
@@ -310,30 +596,52 @@ class TencentCaptchaSolver:
                 continue
             dyn = self.last_dyn or {}
             fg = dyn.get("fg_elem_list") or []
-            if not fg:
-                self._log("warning", f"本轮非滑块验证码（subcapclass={d.get('subcapclass')}，"
-                                     f"提示={dyn.get('instruction')}），转人工/扫码协同")
-                if on_unsupported:
-                    on_unsupported(d, dyn)
-                return None
             bg_cfg = dyn.get("bg_elem_cfg") or {}
             try:
                 bg_bytes = self.session.get(CAPTCHA_DOMAIN + bg_cfg["img_url"],
                                             headers=self.headers, timeout=self.timeout).content
-                sprite_bytes = self.session.get(CAPTCHA_DOMAIN + dyn["sprite_url"],
-                                                headers=self.headers, timeout=self.timeout).content
+                sprite_bytes = None
+                if dyn.get("sprite_url"):
+                    sprite_bytes = self.session.get(CAPTCHA_DOMAIN + dyn["sprite_url"],
+                                                    headers=self.headers, timeout=self.timeout).content
             except Exception as e:
                 self._log("warning", f"验证码图片下载失败：{e}")
                 continue
-            ans = detect_slider_answer(dyn, bg_bytes, sprite_bytes, self.min_confidence)
-            if not ans:
-                self._log("warning", f"第 {i}/{max_rounds} 轮缺口识别置信度不足，刷新重试")
-                continue
-            self._log("info", f"缺口识别 data={ans['data']} 置信度={ans['confidence']}")
-            v = self.verify_answer(d["sess"], ans)
+
+            if fg:
+                ans = detect_slider_answer(dyn, bg_bytes, sprite_bytes, self.min_confidence)
+                if not ans:
+                    self._log("warning", f"第 {i}/{max_rounds} 轮缺口识别置信度不足，刷新重试")
+                    continue
+                self._log("info", f"滑块缺口识别 data={ans['data']} 置信度={ans['confidence']}")
+                payload = ans
+            elif bg_cfg.get("click_cfg"):
+                targets = parse_click_targets(dyn)
+                payload = None
+                if targets:
+                    payload = detect_text_click_answer(dyn, bg_bytes, logger=self.logger)
+                elif (dyn.get("ins_elem_cfg") or []) and sprite_bytes:
+                    payload = detect_icon_click_answer(dyn, bg_bytes, sprite_bytes)
+                if not payload or not payload.get("answers"):
+                    self._log("warning", f"第 {i}/{max_rounds} 轮点选验证码未能识别"
+                                         f"（subcapclass={d.get('subcapclass')}，{dyn.get('instruction')}），转人工协同")
+                    if on_unsupported:
+                        on_unsupported(d, dyn)
+                    return None
+                self._log("info", f"点选识别 {payload['kind']} -> "
+                                  f"{[a['data'] for a in payload['answers']]}")
+                payload = payload["answers"]
+            else:
+                self._log("warning", f"本轮验证码类型暂不支持自动识别（subcapclass={d.get('subcapclass')}，"
+                                     f"提示={dyn.get('instruction')}），转人工/扫码协同")
+                if on_unsupported:
+                    on_unsupported(d, dyn)
+                return None
+
+            v = self.verify_answer(d["sess"], payload)
             code = str((v or {}).get("errorCode", ""))
             if code == "0" and (v or {}).get("ticket"):
-                self._log("success", "腾讯滑块自动验证通过，已获取 ticket")
+                self._log("success", "腾讯验证码自动验证通过，已获取 ticket")
                 return v["ticket"]
             self._log("warning", f"第 {i}/{max_rounds} 轮验证未通过（errorCode={code}），刷新重试")
             time.sleep(0.4)
