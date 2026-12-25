@@ -107,9 +107,10 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 3. **自动识别**（`captcha_solver.py`，不依赖训练，参考 4 个开源项目思路）：
    - **滑块（2402，CapchaBot 思路）**：从精灵图裁出拼图块，多组内边距对背景图做 NCC，并叠加白描边对齐分消除多缺口歧义；`move_factor=[1,0]` 固定 y，`track_limit` 约束 x。`simulate_drag_trajectory()` 提供拟人拖拽轨迹（按下停顿 ~500ms + 缓入缓出微抖动）。
    - **文字点选（2404，captcha_detection 两阶段思路）**：HSV 暖色掩膜 + 形态学合并定位汉字块 → 二值掩膜裁剪送 `ddddocr` 识别（多尺度/多票）→ 与指令文字做最优一一分配。
-   - **图标点选（2408）**：精灵图切出目标图标，背景按暗色笔画切出候选图标，计算多角度旋转 Dice 形状相似度矩阵后做最优一一分配。
-   - **最优分配与置信度（Text_select_captcha 思路）**：`optimal_assignment()` 对目标×候选相似度矩阵穷举最优排列（>6 退化贪心），输出 `margin` 作为拒识依据；匹配低于阈值时直接返回失败转人工，避免乱点。
-4. `POST /cap_union_new_verify`（`application/x-www-form-urlencoded`）提交 `{sess, ans}`，其中 `ans = [{"elem_id":1,"type":"DynAnswerType_POS","data":"x,y"}, ...]`。滑块只有 1 项（拼图块左上角坐标）；点选按指令顺序排列，`elem_id` 为序号、`data` 为点击中心坐标。`errorCode=0` 返回 `ticket` 作为 `captchaToken`；`50` 为答案错误，`12` 为校验异常/环境风控（自动降级人工协同）。
+  - **图标点选（2408）**：精灵图取目标图标墨迹模板，对背景暗度图做粗到细的多尺度 + 多角度（±24°）FFT 归一化互相关（NCC）搜索，取局部峰值聚类后最优一一分配。该方案不依赖背景分割，照片含暗色干扰（如猫、阴影）时仍稳定（置信度 0.90+）。
+  - **最优分配与置信度（Text_select_captcha 思路）**：`optimal_assignment()` 对目标×候选相似度矩阵穷举最优排列（>6 退化贪心），输出 `margin` 作为拒识依据；匹配低于阈值时直接返回失败转人工，避免乱点。
+4. **PoW 工作量证明（`errorCode=12` 的根因）**：`prehandle` 的 `data.comm_captcha_cfg.pow_cfg` 含 `prefix` 与目标 `md5`，`verify` 必须附带 `pow_answer = prefix + suffix`（满足 `md5(pow_answer) == md5`，suffix 暴力搜索通常 < 0.2s）与 `pow_calc_time`（毫秒）。缺少这两个字段时，**即使坐标答案完全正确也会返回 `errorCode=12`**；实测对照：错答 → `50`，答对但无 PoW → `12`，答对且带 PoW → `0` + 144 字符 `ticket`。注意不要附带空的 `collect/eks`（会返回 `206`）。
+5. `POST /cap_union_new_verify`（`application/x-www-form-urlencoded`）提交 `{sess, ans, pow_answer, pow_calc_time}`，其中 `ans = [{"elem_id":1,"type":"DynAnswerType_POS","data":"x,y"}, ...]`。滑块只有 1 项（拼图块左上角坐标）；点选按指令顺序排列，`elem_id` 为序号、`data` 为点击中心坐标。`errorCode=0` 返回 `ticket` 作为 `captchaToken`；`50` 为答案错误，`12` 为答案正确但环境/工作量校验未通过，`206` 为 collect 参数异常。
 
 六种策略：
 
@@ -120,9 +121,9 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `relay` | Sakura 兼容本地 HTTP 服务（`/request/request/$id`、`/request/complete/$id`）+ 二维码，手机完成后自动回传 ticket |
 | `manual` / `ticket` / `pause_exit` | 终端手输 ticket / 使用预填 ticket / 立即停止 |
 
-测试用例与真实样本（`evidence/captcha/`）离线验证了：滑块缺口（两张样本精确到 ±3px）、文字点选（`倍 薄 安` 识别与顺序正确）、图标点选（`1 / 5 / 柱状图` 三个中心坐标正确）、最优分配、拟人轨迹、PoW、Sakura 协议闭环与完整求解链路。`ddddocr` 缺失时仅文字点选会降级人工，其余功能不受影响。
+测试用例与真实样本（`evidence/captcha/`）离线验证了：滑块缺口（两张样本精确到 ±3px）、文字点选（`倍 薄 安` 识别与顺序正确）、图标点选（三张样本含困难背景）、最优分配、拟人轨迹、PoW、Sakura 协议闭环与完整求解链路。`ddddocr` 缺失时仅文字点选会降级人工，其余功能不受影响。
 
-> 说明：线上实测时，连续探测后腾讯对本机 IP 返回 `errorCode=12`（并升级为点选验证码），未能取得线上 `errorCode=0` 的 ticket；早期错误答案返回 `errorCode=50` 已验证答案结构被服务端接受。遇到 `12` 时请刷新验证码、切换网络或使用 `cdp`/人工方式。
+**线上实测**：接入 PoW 后，同一出口 IP 连续多轮自动求解均返回 `errorCode=0` 并取得 144 字符 `ticket`，覆盖滑块拼图、文字点选、图标点选三类验证码；点选偶发识别失败会自动刷新重试（`max_rounds` 次）再降级 `cdp`/人工。
 
 ## 逆向结论摘要
 

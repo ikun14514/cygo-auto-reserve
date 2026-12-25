@@ -434,9 +434,139 @@ def _shape_similarity(tmask, cmask) -> float:
     return best
 
 
+def _ncc_map(image: np.ndarray, tpl: np.ndarray, f_bg=None, shape=None, cache=None):
+    """FFT 实现的归一化互相关匹配（纯 NumPy）。返回 (score_map, F_bg, (fh, fw))。"""
+    H, W = image.shape
+    h, w = tpl.shape
+    if h < 4 or w < 4 or h > H or w > W:
+        return None, f_bg, shape
+    N = float(h * w)
+    t = tpl.astype(np.float64)
+    t = t - t.mean()
+    dt = float(np.sqrt((t * t).sum()))
+    if dt < 1e-6:
+        return None, f_bg, shape
+    if f_bg is None:
+        fh = 1 << int(np.ceil(np.log2(H + 200)))
+        fw = 1 << int(np.ceil(np.log2(W + 200)))
+        f_bg = np.fft.rfft2(image.astype(np.float64), s=(fh, fw))
+        shape = (fh, fw)
+    fh, fw = shape
+    f_t = np.fft.rfft2(t[::-1, ::-1], s=(fh, fw))
+    corr = np.fft.irfft2(f_bg * f_t, s=(fh, fw))[h - 1:H, w - 1:W]
+
+    key = (h, w)
+    if cache is None or key not in cache:
+        img = image.astype(np.float64)
+
+        def _box_sum(a):
+            s = np.pad(a, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+            return s[h:, w:] - s[:-h, w:] - s[h:, :-w] + s[:-h, :-w]
+
+        s1 = _box_sum(img)
+        s2 = _box_sum(img * img)
+        var = np.maximum(s2 - (s1 * s1) / N, 1e-6)
+        denom_base = np.sqrt(var)
+        if cache is not None:
+            cache[key] = denom_base
+    else:
+        denom_base = cache[key]
+    return corr / (denom_base * dt), f_bg, shape
+
+
+def _transform_ink(patch: np.ndarray, scale: float, angle: float):
+    """对图标墨迹模板做缩放 + 旋转（PIL），返回裁剪掉空边后的 float 模板。"""
+    from PIL import Image as _PILImage
+    im = _PILImage.fromarray(np.clip(patch * 255.0, 0, 255).astype(np.uint8))
+    nw = max(6, int(round(patch.shape[1] * scale)))
+    nh = max(6, int(round(patch.shape[0] * scale)))
+    im = im.resize((nw, nh), _PILImage.BILINEAR)
+    if angle:
+        im = im.rotate(angle, resample=_PILImage.BILINEAR, expand=True, fillcolor=0)
+    arr = np.asarray(im).astype(np.float32) / 255.0
+    ys, xs = np.where(arr > 0.08)
+    if len(xs) == 0:
+        return None
+    return arr[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _downsample2(a: np.ndarray) -> np.ndarray:
+    """2x2 均值池化降采样。"""
+    h, w = a.shape[0] // 2 * 2, a.shape[1] // 2 * 2
+    return (a[:h:2, :w:2] + a[1:h:2, :w:2] + a[:h:2, 1:w:2] + a[1:h:2, 1:w:2]) * 0.25
+
+
+def _icon_peaks(bg_dark: np.ndarray, patch: np.ndarray, ctx: dict, top_k: int = 4):
+    """粗到细多尺度/多角度 NCC 搜索图标：半分辨率粗搜 → 全分辨率局部 ROI 细化。"""
+    bg_half = ctx["bg_half"]
+    shape_half = ctx["shape_half"]
+    cache_half = ctx["cache_half"]
+
+    # 半分辨率粗搜
+    best = (-1.0, 0, 0, 1.0, 0.0)
+    for scale in (0.9, 1.15, 1.4, 1.65, 1.9, 2.15):
+        for ang in range(-24, 25, 8):
+            tpl = _transform_ink(patch, scale * 0.5, ang)
+            if tpl is None:
+                continue
+            m, _, _ = _ncc_map(bg_half, tpl, ctx["f_half"], shape_half, cache_half)
+            if m is None or m.size == 0:
+                continue
+            flat = int(np.argmax(m))
+            score = float(m.ravel()[flat])
+            if score > best[0]:
+                py, px = divmod(flat, m.shape[1])
+                best = (score, (px + tpl.shape[1] / 2) * 2, (py + tpl.shape[0] / 2) * 2, scale, ang)
+
+    # 全分辨率局部 ROI 细化（粗搜位置 ±110 像素）
+    cx0, cy0 = int(best[1]), int(best[2])
+    R = 110
+    y0, y1 = max(0, cy0 - R), min(bg_dark.shape[0], cy0 + R)
+    x0, x1 = max(0, cx0 - R), min(bg_dark.shape[1], cx0 + R)
+    roi = bg_dark[y0:y1, x0:x1]
+    f_roi = np.fft.rfft2(roi.astype(np.float64), s=(512, 512))
+    shape_roi = (512, 512)
+    cache_roi = {}
+    bestf = (-1.0, 0, 0, best[3], best[4])
+    s0, a0 = best[3], best[4]
+    for ds in (-0.12, -0.06, 0.0, 0.06, 0.12):
+        for da in (-6, -3, 0, 3, 6):
+            scale, ang = s0 + ds, a0 + da
+            if scale < 0.7 or scale > 2.5:
+                continue
+            tpl = _transform_ink(patch, scale, ang)
+            if tpl is None:
+                continue
+            m, _, _ = _ncc_map(roi, tpl, f_roi, shape_roi, cache_roi)
+            if m is None or m.size == 0:
+                continue
+            flat = int(np.argmax(m))
+            score = float(m.ravel()[flat])
+            if score > bestf[0]:
+                py, px = divmod(flat, m.shape[1])
+                bestf = (score, x0 + px + tpl.shape[1] // 2, y0 + py + tpl.shape[0] // 2, scale, ang)
+
+    # 用最优变换的响应图取多个局部峰值（供最优分配消歧）
+    peaks = []
+    tpl = _transform_ink(patch, bestf[3], bestf[4])
+    if tpl is None:
+        return peaks
+    m, _, _ = _ncc_map(roi, tpl, f_roi, shape_roi, cache_roi)
+    if m is None:
+        return peaks
+    work = m.copy()
+    for _ in range(top_k):
+        flat = int(np.argmax(work))
+        score = float(work.ravel()[flat])
+        py, px = divmod(flat, work.shape[1])
+        peaks.append((score, int(x0 + px + tpl.shape[1] // 2), int(y0 + py + tpl.shape[0] // 2)))
+        work[max(0, py - 30):py + 31, max(0, px - 30):px + 31] = -1.0
+    return peaks
+
+
 def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
-                             min_score: float = 0.62) -> dict | None:
-    """2408 图标点选：精灵图切出 N 个目标图标，在背景中按形状相似度找对应图标并给点击坐标。"""
+                             min_score: float = 0.6) -> dict | None:
+    """2408 图标点选：精灵图取目标图标墨迹，在背景暗度图上做多尺度/旋转 NCC 搜索，再最优分配。"""
     sprite = _load_image(sprite_bytes)
     bg = _load_image(bg_bytes)
     ins = dyn.get("ins_elem_cfg") or []
@@ -444,30 +574,54 @@ def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
         return None
     sx, sy = ins[0].get("sprite_pos") or [0, 0]
     sw, sh = ins[0].get("size_2d") or [sprite.shape[1], sprite.shape[0]]
-    roi = sprite[sy:sy + sh, sx:sx + sw]
-    t_boxes = _segment_blobs(roi, th=120, k=3, min_area=60)
-    if not t_boxes:
+    roi = _rgb_gray(sprite[sy:sy + sh, sx:sx + sw])
+    bg_level = float(np.median(roi))
+    ink = np.clip((bg_level - roi) / max(bg_level, 1.0), 0.0, 1.0)
+    blobs = [b for b in _connected_components(_dilate_mask(ink > 0.25, 3)) if b[4] >= 40]
+    blobs.sort(key=lambda b: b[0])  # 从左到右即点击顺序
+    patches = []
+    for x, y, w, h, _a in blobs:
+        sub = ink[y:y + h, x:x + w]
+        ys, xs = np.where(sub > 0.2)
+        if len(xs) == 0:
+            continue
+        patches.append(sub[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    if not patches:
         return None
-    t_boxes.sort(key=lambda b: b[0])  # 从左到右即点击顺序
 
-    bh, bw = bg.shape[:2]
-    c_boxes = [b for b in _segment_blobs(bg, th=90, k=9, min_area=150)
-               if 0.035 * bw <= b[2] <= 0.32 * bw and 0.05 * bh <= b[3] <= 0.32 * bh]
-    if len(c_boxes) < len(t_boxes):
+    bg_dark = 255.0 - _rgb_gray(bg)
+    bg_half = _downsample2(bg_dark)
+    hh, hw = bg_half.shape
+    fh = 1 << int(np.ceil(np.log2(hh + 120)))
+    fw = 1 << int(np.ceil(np.log2(hw + 120)))
+    ctx = {
+        "bg_half": bg_half,
+        "f_half": np.fft.rfft2(bg_half.astype(np.float64), s=(fh, fw)),
+        "shape_half": (fh, fw),
+        "cache_half": {},
+    }
+    all_peaks = [_icon_peaks(bg_dark, p, ctx) for p in patches]
+    if any(not pk for pk in all_peaks):
         return None
-    t_masks = []
-    for b in t_boxes:
-        m = _tight_dark_mask(roi, b, 120)
-        if m is not None:
-            t_masks.append(m)
-    if len(t_masks) != len(t_boxes):
-        return None
-    c_masks = [_tight_dark_mask(bg, b, 90) for b in c_boxes]
-    sim = [[0.0] * len(c_boxes) for _ in t_masks]
-    for ti, tm in enumerate(t_masks):
-        for ci, cm in enumerate(c_masks):
-            if cm is not None:
-                sim[ti][ci] = _shape_similarity(tm, cm)
+
+    # 汇总所有峰值并按距离聚类为候选图标位置
+    clusters = []  # [[cx, cy, [(ti, score), ...]], ...]
+    for ti, peaks in enumerate(all_peaks):
+        for score, cx, cy in peaks:
+            hit = None
+            for c in clusters:
+                if abs(c[0] - cx) <= 38 and abs(c[1] - cy) <= 38:
+                    hit = c
+                    break
+            if hit is None:
+                hit = [cx, cy, []]
+                clusters.append(hit)
+            hit[2].append((ti, score))
+    sim = [[0.0] * len(clusters) for _ in patches]
+    for ci, c in enumerate(clusters):
+        for ti, score in c[2]:
+            if score > sim[ti][ci]:
+                sim[ti][ci] = score
     perm, _, margin = optimal_assignment(sim)
     answers = []
     chosen_scores = []
@@ -475,11 +629,11 @@ def detect_icon_click_answer(dyn: dict, bg_bytes: bytes, sprite_bytes: bytes,
         if ci < 0 or sim[ti][ci] < min_score:
             return None
         chosen_scores.append(round(sim[ti][ci], 3))
-        x, y, w, h = c_boxes[ci]
+        cx, cy = clusters[ci][0], clusters[ci][1]
         answers.append({
             "elem_id": ti + 1,
             "type": "DynAnswerType_POS",
-            "data": f"{int(x + w // 2)},{int(y + h // 2)}",
+            "data": f"{int(cx)},{int(cy)}",
         })
     return {"kind": "icon_click", "answers": answers,
             "confidence": round(min(chosen_scores), 3),
@@ -629,15 +783,19 @@ class TencentCaptchaSolver:
             self._log("warning", f"captcha prehandle 异常：{e}")
             return None
 
-    def verify_answer(self, sess: str, answer: dict | list[dict]) -> dict | None:
+    def verify_answer(self, sess: str, answer: dict | list[dict],
+                      pow_fields: dict | None = None) -> dict | None:
         items = answer if isinstance(answer, list) else [answer]
         ans = json.dumps([{
             "elem_id": a["elem_id"],
             "type": a["type"],
             "data": a["data"],
         } for a in items], separators=(",", ":"))
+        body = {"sess": sess, "ans": ans}
+        if pow_fields:
+            body.update(pow_fields)
         try:
-            r = self.session.post(VERIFY_URL, data={"sess": sess, "ans": ans},
+            r = self.session.post(VERIFY_URL, data=body,
                                   headers={**self.headers, "content-type": "application/x-www-form-urlencoded"},
                                   timeout=self.timeout)
             if r.status_code != 200:
@@ -647,11 +805,29 @@ class TencentCaptchaSolver:
             self._log("warning", f"captcha verify 异常：{e}")
             return None
 
+    @staticmethod
+    def prepare_pow(d: dict) -> dict:
+        """求解 prehandle 下发的 pow_cfg（prefix + md5），返回 {pow_answer, pow_calc_time}。
+        实测缺少这两个字段时即使答案正确也会返回 errorCode=12（环境/工作量为空校验失败）。"""
+        pow_cfg = (((d.get("data") or {}).get("comm_captcha_cfg") or {}).get("pow_cfg") or {})
+        prefix, target = str(pow_cfg.get("prefix") or ""), str(pow_cfg.get("md5") or "")
+        if not prefix or not target:
+            return {}
+        t0 = time.perf_counter()
+        suffix = solve_pow(prefix, target)
+        if suffix is None:
+            return {}
+        return {
+            "pow_answer": prefix + suffix,
+            "pow_calc_time": str(max(1, int((time.perf_counter() - t0) * 1000))),
+        }
+
     def solve(self, max_rounds: int = 3, on_unsupported=None) -> str | None:
         """
         尝试自动完成腾讯验证码（滑块 / 文字点选 / 图标点选），返回 ticket；失败返回 None。
         on_unsupported(d, dyn) 可选回调：当遇到无法自动处理的类型时调用，用于转人工协同。
         """
+        last_unrecognized = None
         for i in range(1, max_rounds + 1):
             d = self.prehandle()
             if not d:
@@ -685,11 +861,10 @@ class TencentCaptchaSolver:
                 elif (dyn.get("ins_elem_cfg") or []) and sprite_bytes:
                     payload = detect_icon_click_answer(dyn, bg_bytes, sprite_bytes)
                 if not payload or not payload.get("answers"):
-                    self._log("warning", f"第 {i}/{max_rounds} 轮点选验证码未能识别"
-                                         f"（subcapclass={d.get('subcapclass')}，{dyn.get('instruction')}），转人工协同")
-                    if on_unsupported:
-                        on_unsupported(d, dyn)
-                    return None
+                    self._log("warning", f"第 {i}/{max_rounds} 轮点选验证码未能识别或置信度不足"
+                                         f"（subcapclass={d.get('subcapclass')}，{dyn.get('instruction')}），刷新重试")
+                    last_unrecognized = (d, dyn)
+                    continue
                 self._log("info", f"点选识别 {payload['kind']} -> "
                                   f"{[a['data'] for a in payload['answers']]}")
                 payload = payload["answers"]
@@ -700,13 +875,22 @@ class TencentCaptchaSolver:
                     on_unsupported(d, dyn)
                 return None
 
-            v = self.verify_answer(d["sess"], payload)
+            pow_fields = self.prepare_pow(d)
+            if not pow_fields and ((((d.get("data") or {}).get("comm_captcha_cfg") or {}).get("pow_cfg"))):
+                self._log("warning", "本轮 PoW 求解失败，verify 可能返回 errorCode=12")
+            v = self.verify_answer(d["sess"], payload, pow_fields=pow_fields)
             code = str((v or {}).get("errorCode", ""))
             if code == "0" and (v or {}).get("ticket"):
                 self._log("success", "腾讯验证码自动验证通过，已获取 ticket")
                 return v["ticket"]
-            self._log("warning", f"第 {i}/{max_rounds} 轮验证未通过（errorCode={code}），刷新重试")
+            if code == "12":
+                self._log("warning", f"第 {i}/{max_rounds} 轮验证未通过（errorCode=12：答案正确但环境/工作量校验未通过，"
+                                     f"请检查 PoW 字段或请求频率），刷新重试")
+            else:
+                self._log("warning", f"第 {i}/{max_rounds} 轮验证未通过（errorCode={code}），刷新重试")
             time.sleep(0.4)
+        if last_unrecognized and on_unsupported:
+            on_unsupported(*last_unrecognized)
         return None
 
 

@@ -469,6 +469,11 @@ def test_captcha_solver():
         def post(self, url, data=None, **kw):
             ans = _json.loads(data["ans"])[0]
             assert ans["data"] == "526,206" and data["sess"] == d["sess"]
+            pow_cfg = d["data"]["comm_captcha_cfg"]["pow_cfg"]
+            assert data["pow_answer"].startswith(pow_cfg["prefix"])
+            import hashlib as _hl
+            assert _hl.md5(data["pow_answer"].encode()).hexdigest() == pow_cfg["md5"]
+            assert data["pow_calc_time"].isdigit()
             return FakeResp(_json.dumps({"errorCode": "0", "ticket": "t-mock-ok", "randstr": "@R"}))
 
     solver = cs.TencentCaptchaSolver("194145138", session=FakeSession())
@@ -498,11 +503,24 @@ def test_captcha_solver():
                                      (ev / "click2408_sprite.png").read_bytes())
     assert r8 and r8["confidence"] >= 0.62, r8
     pts8 = [a["data"] for a in r8["answers"]]
-    exp8 = ["279,42", "199,119", "199,359"]
+    exp8 = ["280,42", "200,120", "200,359"]
     for got, exp in zip(pts8, exp8):
         gx, gy = (int(v) for v in got.split(","))
         ex, ey = (int(v) for v in exp.split(","))
         assert abs(gx - ex) <= 8 and abs(gy - ey) <= 8, (pts8, exp8)
+
+    # 2408 困难样本（照片背景含猫/暗部干扰，旧暗色连通域法会失败）：粗到细 NCC 匹配
+    d8b = _json.loads((ev / "click2408_alt.json").read_text(encoding="utf-8"))
+    r8b = cs.detect_icon_click_answer(d8b["data"]["dyn_show_info"],
+                                      (ev / "click2408_alt_bg.png").read_bytes(),
+                                      (ev / "click2408_alt_sprite.png").read_bytes())
+    assert r8b and r8b["confidence"] >= 0.8, r8b
+    pts8b = [a["data"] for a in r8b["answers"]]
+    exp8b = ["120,40", "200,200", "603,360"]
+    for got, exp in zip(pts8b, exp8b):
+        gx, gy = (int(v) for v in got.split(","))
+        ex, ey = (int(v) for v in exp.split(","))
+        assert abs(gx - ex) <= 12 and abs(gy - ey) <= 12, (pts8b, exp8b)
 
     # 点选完整求解链路（FakeSession）
     class FakeClickSession(FakeSession):
@@ -519,6 +537,10 @@ def test_captcha_solver():
             items = _json.loads(data["ans"])
             self.posted = items
             assert [x["elem_id"] for x in items] == [1, 2, 3]
+            pow_cfg = d4["data"]["comm_captcha_cfg"]["pow_cfg"]
+            import hashlib as _hl
+            assert data["pow_answer"].startswith(pow_cfg["prefix"])
+            assert _hl.md5(data["pow_answer"].encode()).hexdigest() == pow_cfg["md5"]
             return FakeResp(_json.dumps({"errorCode": "0", "ticket": "t-click-ok", "randstr": "@R"}))
 
     fcs = FakeClickSession()
