@@ -31,6 +31,7 @@ import secrets
 import socket
 import struct
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -720,6 +721,27 @@ DEFAULT_NTP_SERVERS = [
     "time.cloudflare.com",
     "pool.ntp.org",
 ]
+# 自动选源候选池：境内可达源优先，同时保留国际源兜底；最终用哪些由实际探测结果决定
+NTP_CANDIDATE_POOL = [
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "ntp.ntsc.ac.cn",
+    "cn.ntp.org.cn",
+    "ntp.sjtu.edu.cn",
+    "ntp.tuna.tsinghua.edu.cn",
+    "ntp.ustc.edu.cn",
+    "cn.pool.ntp.org",
+    "pool.ntp.org",
+    "time.apple.com",
+    "time.windows.com",
+    "ntp.ubuntu.com",
+    "time.cloudflare.com",
+    "time.nist.gov",
+    "time.google.com",
+]
+NTP_AUTO_PICK = 3                      # 自动选源最终保留的源数量
+NTP_AUTO_MAX_RTT_MS = 1500.0           # 自动选源：RTT 超过此值的候选不采用
+NTP_AUTO_MAX_OFFSET_DIFF_MS = 300.0    # 自动选源：与中位偏差相差超过此值的离群源剔除
 
 
 def _parse_ntp_server(spec: str) -> tuple[str, int]:
@@ -730,6 +752,24 @@ def _parse_ntp_server(spec: str) -> tuple[str, int]:
         if port.isdigit():
             return host, int(port)
     return s, 123
+
+
+def _ntp_median(values: list[float]) -> float:
+    xs = sorted(values)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+
+
+def _dedupe_specs(specs) -> list[str]:
+    """去空、去重（不区分大小写），保持原有顺序。"""
+    out, seen = [], set()
+    for spec in specs or []:
+        s = str(spec).strip()
+        key = s.lower()
+        if s and key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
 
 
 def ntp_query(host: str, port: int = 123, timeout: float = 1.5) -> dict:
@@ -787,40 +827,124 @@ def ntp_query(host: str, port: int = 123, timeout: float = 1.5) -> dict:
     }
 
 
-def ntp_sync(servers: list[str] | None = None, timeout: float = 1.5, samples: int = 2,
-             logger=None) -> dict | None:
-    """查询多个 NTP 服务器，每台取最小 RTT 样本，再取各服务器偏差中位数。失败返回 None。"""
-    servers = list(servers or DEFAULT_NTP_SERVERS)
-    results = []
-    for spec in servers:
-        host, port = _parse_ntp_server(spec)
-        best = None
-        for _ in range(max(1, samples)):
-            try:
-                info = ntp_query(host, port, timeout=timeout)
-            except Exception as e:
-                if logger:
-                    logger.debug(f"NTP {spec} 查询失败：{e}")
-                continue
-            if info["delay_ms"] > 2000:
-                continue
-            if best is None or info["delay_ms"] < best["delay_ms"]:
-                best = info
-        if best is not None:
-            best["spec"] = spec
-            results.append(best)
+def _probe_ntp_server(spec: str, timeout: float = 1.5, samples: int = 2, logger=None) -> dict | None:
+    """单个源的多次采样：取 RTT 最小的样本（丢弃 >2000ms 的样本），失败返回 None。"""
+    host, port = _parse_ntp_server(spec)
+    best = None
+    for _ in range(max(1, samples)):
+        try:
+            info = ntp_query(host, port, timeout=timeout)
+        except Exception as e:
+            if logger:
+                logger.debug(f"NTP {spec} 查询失败：{e}")
+            continue
+        if info["delay_ms"] > 2000:
+            continue
+        if best is None or info["delay_ms"] < best["delay_ms"]:
+            best = info
+    if best is not None:
+        best["spec"] = spec
+    return best
+
+
+def _probe_ntp_servers_parallel(specs: list[str], timeout: float = 1.5, samples: int = 1,
+                                logger=None) -> list[dict]:
+    """并发探测多个 NTP 源：总等待时间约为 samples*timeout，不随候选数量线性增长。
+
+    使用 daemon 线程 + join(deadline)：即使个别源 DNS 解析卡住，也不会拖住整体校时。
+    """
+    results: list[dict] = []
+    lock = threading.Lock()
+
+    def _worker(spec: str):
+        got = _probe_ntp_server(spec, timeout=timeout, samples=samples, logger=logger)
+        if got is not None:
+            with lock:
+                results.append(got)
+
+    threads = []
+    for i, spec in enumerate(specs):
+        t = threading.Thread(target=_worker, args=(spec,), daemon=True, name=f"ntp-probe-{i}")
+        t.start()
+        threads.append(t)
+    deadline = time.monotonic() + max(0.2, timeout * max(1, samples) + 0.3)
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    with lock:
+        return list(results)
+
+
+def _select_ntp_sources(results: list[dict], max_rtt_ms: float = NTP_AUTO_MAX_RTT_MS,
+                        max_offset_diff_ms: float = NTP_AUTO_MAX_OFFSET_DIFF_MS,
+                        pick: int = NTP_AUTO_PICK) -> list[dict]:
+    """
+    从探测成功的源中选出可信源：
+      1. 剔除 RTT > max_rtt_ms 的慢源（全部超限时保留全部，聊胜于无）；
+      2. 以所有候选偏差的中位数为基准，剔除偏差离群 > max_offset_diff_ms 的源（防假源/时区错源）；
+      3. 按 (RTT, stratum) 排序，取前 pick 个（低延迟优先）。
+    """
     if not results:
-        return None
-    offs = sorted(r["offset_ms"] for r in results)
-    n = len(offs)
-    median = offs[n // 2] if n % 2 else (offs[n // 2 - 1] + offs[n // 2]) / 2.0
+        return []
+    usable = [r for r in results if r["delay_ms"] <= max_rtt_ms] or list(results)
+    med = _ntp_median([r["offset_ms"] for r in usable])
+    inliers = [r for r in usable if abs(r["offset_ms"] - med) <= max_offset_diff_ms] or list(usable)
+    inliers.sort(key=lambda r: (r["delay_ms"], r["stratum"], abs(r["offset_ms"] - med)))
+    return inliers[:max(1, int(pick))]
+
+
+def _build_ntp_info(used: list[dict], *, probed: int, reachable: int, auto: bool) -> dict:
+    offs = [r["offset_ms"] for r in used]
     return {
-        "offset_ms": median,
-        "delay_ms": min(r["delay_ms"] for r in results),
-        "stratum": min(r["stratum"] for r in results),
-        "servers_ok": len(results),
-        "samples": results,
+        "offset_ms": _ntp_median(offs),
+        "delay_ms": min(r["delay_ms"] for r in used),
+        "stratum": min(r["stratum"] for r in used),
+        "servers_ok": len(used),
+        "samples": used,
+        "selected": [r.get("spec") or r["server"] for r in used],
+        "probed": probed,
+        "reachable": reachable,
+        "auto": auto,
     }
+
+
+def ntp_sync(servers: list[str] | None = None, timeout: float = 1.5, samples: int = 2,
+             logger=None, auto_select: bool = False,
+             max_rtt_ms: float = NTP_AUTO_MAX_RTT_MS,
+             max_offset_diff_ms: float = NTP_AUTO_MAX_OFFSET_DIFF_MS,
+             pick: int = NTP_AUTO_PICK) -> dict | None:
+    """
+    查询 NTP 服务器并返回校时结果；全部失败返回 None。
+
+    auto_select=False：使用给定服务器列表，每台 samples 次取最小 RTT 样本，再取各源偏差中位数。
+    auto_select=True ：把 servers 当作候选池并发探测（每源 1 次，整体耗时≈单次 timeout）：
+      - 自动跳过不可达 / RTT 超限 / 偏差离群的源（例如境内连不上的 Cloudflare）；
+      - 选出最优 pick 个源后再各测 samples 次（复测失败则回退首轮结果）；
+      - 最终偏差取选中源的中位数。
+    返回的 selected 字段为本次实际采用的源列表，可供上层缓存复用。
+    """
+    specs = _dedupe_specs(servers or DEFAULT_NTP_SERVERS)
+    if not specs:
+        return None
+
+    if not auto_select:
+        results = _probe_ntp_servers_parallel(specs, timeout=timeout, samples=samples, logger=logger)
+        if not results:
+            return None
+        return _build_ntp_info(results, probed=len(specs), reachable=len(results), auto=False)
+
+    first = _probe_ntp_servers_parallel(specs, timeout=timeout, samples=1, logger=logger)
+    reachable = len(first)
+    if not first:
+        return None
+    chosen = _select_ntp_sources(first, max_rtt_ms=max_rtt_ms,
+                                 max_offset_diff_ms=max_offset_diff_ms, pick=pick)
+    chosen_specs = [r["spec"] for r in chosen]
+    used = chosen
+    if samples > 1:
+        recheck = _probe_ntp_servers_parallel(chosen_specs, timeout=timeout, samples=samples, logger=logger)
+        by_spec = {r["spec"]: r for r in recheck}
+        used = [by_spec.get(r["spec"], r) for r in chosen]  # 复测失败的源回退首轮探测结果
+    return _build_ntp_info(used, probed=len(specs), reachable=reachable, auto=True)
 
 
 # ---------------- API 客户端 ----------------
@@ -843,6 +967,8 @@ class CygoAPI:
         self.ntp_offset_ms = 0
         self.ntp_delay_ms = 0
         self.ntp_info = None
+        self.ntp_selected: list[str] = []   # 自动选源结果（spec 列表）
+        self._ntp_selected_at = 0.0         # 上次完整选源时间戳
         self.req_count = 0                  # 本次运行向小程序后端发起的 HTTP 请求总数（用于审计节流效果）
         self.backend_vs_ntp_ms = None
         self._last_ntp_check = 0.0
@@ -997,9 +1123,53 @@ class CygoAPI:
         return self._apply_backend_time(int(st), t0, t1)
 
     def sync_clock_ntp(self, servers: list[str] | None = None, timeout: float | None = None) -> dict | None:
-        servers = servers or self.cfg.get("ntp_servers") or DEFAULT_NTP_SERVERS
         tmo = float(timeout if timeout is not None else self.cfg.get("ntp_timeout", 1.5))
-        info = ntp_sync(servers, timeout=tmo, samples=2, logger=self.log)
+        auto = bool(self.cfg.get("ntp_auto_select", True)) and servers is None
+
+        if not auto:
+            servers = servers or self.cfg.get("ntp_servers") or DEFAULT_NTP_SERVERS
+            info = ntp_sync(servers, timeout=tmo, samples=2, logger=self.log)
+        else:
+            now = time.time()
+            reselect = float(self.cfg.get("ntp_reselect_interval", 1800.0))
+            info = None
+            # 复用上次选源结果，避免每次校时都重新探测整个候选池
+            if self.ntp_selected and (now - self._ntp_selected_at) < reselect:
+                prev_selected = list(self.ntp_selected)
+                info = ntp_sync(prev_selected, timeout=tmo, samples=2, logger=self.log)
+                if info is not None:
+                    info["auto"] = True
+                    used_specs = list(info.get("selected") or [])
+                    if used_specs and len(used_specs) < len(prev_selected):
+                        # 部分已选源失效：收缩到本次可达的源，避免后续每次校时都等超时
+                        self.ntp_selected = used_specs
+                        self.log_warn(f"NTP 自动选源：部分已选源不可达，暂用 {', '.join(used_specs)}")
+                        if len(used_specs) < min(2, int(self.cfg.get("ntp_pick_count", NTP_AUTO_PICK))):
+                            self._ntp_selected_at = 0.0  # 仅剩单源：下次重新全量选源
+                else:
+                    self.log_warn("NTP 自动选源：已选源均不可达，重新探测候选池")
+                    self.ntp_selected = []
+            if info is None:
+                preferred = list(self.cfg.get("ntp_servers") or [])
+                pool = list(self.cfg.get("ntp_candidates") or NTP_CANDIDATE_POOL)
+                candidates = _dedupe_specs(preferred + pool)
+                info = ntp_sync(
+                    candidates, timeout=tmo, samples=2, logger=self.log, auto_select=True,
+                    max_rtt_ms=float(self.cfg.get("ntp_max_rtt_ms", NTP_AUTO_MAX_RTT_MS)),
+                    max_offset_diff_ms=float(self.cfg.get("ntp_max_offset_diff_ms", NTP_AUTO_MAX_OFFSET_DIFF_MS)),
+                    pick=int(self.cfg.get("ntp_pick_count", NTP_AUTO_PICK)),
+                )
+                if info is not None:
+                    self.ntp_selected = list(info.get("selected") or [])
+                    self._ntp_selected_at = time.time()
+                    self.log_info(
+                        f"NTP 自动选源：探测 {info.get('probed', len(candidates))} 个候选，"
+                        f"可达 {info.get('reachable', 0)} 个，采用 {info['servers_ok']} 个源："
+                        f"{', '.join(self.ntp_selected)}"
+                    )
+                else:
+                    self.log_warn(f"NTP 自动选源：{len(candidates)} 个候选源全部不可达")
+
         self.ntp_info = info
         if info:
             self.ntp_offset_ms = int(round(info["offset_ms"]))

@@ -85,9 +85,15 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `lead_ms` | `0` | 开抢提前触发量（毫秒） |
 | `time_offset` | `0.0` | 手动时间偏移（秒），叠加在自动校时之上 |
 | `time_sync` | `auto` | `auto`（后端为准 + NTP 交叉校验，后端失败用 NTP）/ `backend`（仅后端）/ `ntp`（优先 NTP，失败回退后端） |
-| `ntp_servers` | 阿里/腾讯/Cloudflare/pool | NTP 服务器列表，支持 `host` 或 `host:port` |
+| `ntp_auto_select` | `true` | 自动探测选源：并发探测候选池，剔除不可达/高 RTT/离群源，选出最优源并复用（适合境内 Cloudflare 不可达场景） |
+| `ntp_servers` | 阿里/腾讯/Cloudflare/pool | 静态 NTP 源列表，支持 `host` 或 `host:port`；`ntp_auto_select=true` 时作为首选候选 |
+| `ntp_candidates` | 境内优先候选池（`cygo_api.NTP_CANDIDATE_POOL`） | 自动选源候选池：阿里/腾讯/国家授时中心/交大/清华/中科大/cn.pool + 国际源兜底 |
 | `ntp_timeout` | `1.5` | 单个 NTP 查询超时（秒） |
 | `ntp_check_interval` | `600` | `auto` 模式下 NTP 交叉校验间隔（秒） |
+| `ntp_reselect_interval` | `1800` | 自动选源结果复用时长（秒）；到期或已选源失效时重新探测候选池 |
+| `ntp_max_rtt_ms` | `1500` | 自动选源：RTT 超过此值的源不采用（全部超限时兜底保留） |
+| `ntp_max_offset_diff_ms` | `300` | 自动选源：与中位偏差相差超过此值的离群源剔除 |
+| `ntp_pick_count` | `3` | 自动选源：最终保留的源数量（最终偏差取这些源的中位数） |
 | `idle_sync_sec` / `wait_sync_sec` / `near_sync_sec` | `600` / `120` / `30` | 等待期后台校时基础间隔（秒，±15% 抖动）：距开抢 >1h / 5–60min / <5min 三档 |
 | `open_time_ttl` | `120` | `open-time` 查询结果缓存秒数（开抢时间未公布时不每轮重复请求） |
 | `detect_max_delay` | `15` | 检测模式余量无变化时指数退避上限（秒） |
@@ -137,7 +143,8 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 ## 校时机制（后端 `/time` 与 NTP）
 
 - **默认 `time_sync=auto`**：`基准 = 小程序后端 GET /api/open/v1/time`。等待开抢期间不再固定每 30s 请求，而是按剩余时间分级 + ±15% 抖动：>1h 每约 600s、5–60min 每约 120s、<5min 每约 30s，进入最后 60s 做一次最终校时后按本地时钟对齐到点；所有携带 `serverTime` 的业务响应也会顺带更新偏差（因此实际漂移远小于间隔）。NTP 仅在启动时、之后每 10 分钟做交叉校验；若后端 `/time` 不可用则自动改用 NTP。
-- **`time_sync=ntp`**：按同样分级节奏优先走公共 NTP（`ntp.aliyun.com`、`ntp.tencent.com`、`time.cloudflare.com`、`pool.ntp.org`，纯标准库 UDP/123，4 时间戳法：`offset=((t1-t0)+(t2-t3))/2`），不产生任何后端请求；失败回退后端。
+- **`time_sync=ntp`**：按同样分级节奏优先走公共 NTP（纯标准库 UDP/123，4 时间戳法：`offset=((t1-t0)+(t2-t3))/2`），不产生任何后端请求；失败回退后端。
+- **NTP 自动选源（`ntp_auto_select=true`，默认开启）**：把 `ntp_servers`（首选）+ `ntp_candidates`（候选池，境内源优先）去重后**并发探测**（每源 1 次，整体耗时≈单次 `ntp_timeout`），自动跳过不可达的源（如境内连不上的 `time.cloudflare.com`）、RTT 超过 `ntp_max_rtt_ms` 的慢源、偏差偏离中位数超过 `ntp_max_offset_diff_ms` 的离群源；按 (RTT, stratum) 选出最优 `ntp_pick_count` 个源后再复测 `samples` 次，最终偏差取选中源中位数。选中的源在 `ntp_reselect_interval`（默认 30 分钟）内复用，到期或全部失效时自动重新探测；设为 `false` 则退回旧版固定 `ntp_servers` 列表。
 - **`time_sync=backend`**：仅使用后端 `/time`。
 - 后端校时已从「响应到达时刻」改为 **HTTP RTT 中点**估算（`serverTime - (t_req+t_resp)/2`），抵消约一半往返延迟误差。
 - 为什么 `auto` 以后端为准：`X-Ts` 签名由后端按自己的时钟校验（偏差过大报 `40103`），场次 `signupStart` 也是后端时钟的 epoch，因此开抢与签名都必须对齐后端；NTP 用于交叉校验/兜底。

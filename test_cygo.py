@@ -558,59 +558,128 @@ def test_ntp_sync():
     import struct
     import threading
 
-    server_time_offset = 2.5  # 模拟服务器比本机快 2.5s
-    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    srv.bind(("127.0.0.1", 0))
-    port = srv.getsockname()[1]
-    stop = threading.Event()
+    def start_fake_ntp(server_time_offset, stratum=2):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        stop = threading.Event()
 
-    def _serve():
-        srv.settimeout(0.15)
-        while not stop.is_set():
-            try:
-                data, addr = srv.recvfrom(512)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            if len(data) < 48:
-                continue
-            s0, f0 = struct.unpack_from("!II", data, 40)
-            now_ntp = c.time.time() + c.NTP_EPOCH_DELTA + server_time_offset
-            s2 = int(now_ntp)
-            f2 = int((now_ntp - s2) * 4294967296.0)
-            s1 = int(now_ntp - 0.001)
-            f1 = int((now_ntp - 0.001 - s1) * 4294967296.0)
-            resp = bytearray(48)
-            resp[0] = 0x1C  # LI=0 VN=3 Mode=4(server)
-            resp[1] = 2    # stratum
-            struct.pack_into("!II", resp, 24, s0, f0)  # originate 回显请求发送时间
-            struct.pack_into("!II", resp, 32, s1, f1)  # receive
-            struct.pack_into("!II", resp, 40, s2, f2)  # transmit
-            srv.sendto(bytes(resp), addr)
+        def _serve():
+            srv.settimeout(0.15)
+            while not stop.is_set():
+                try:
+                    data, addr = srv.recvfrom(512)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if len(data) < 48:
+                    continue
+                s0, f0 = struct.unpack_from("!II", data, 40)
+                now_ntp = c.time.time() + c.NTP_EPOCH_DELTA + server_time_offset
+                s2 = int(now_ntp)
+                f2 = int((now_ntp - s2) * 4294967296.0)
+                s1 = int(now_ntp - 0.001)
+                f1 = int((now_ntp - 0.001 - s1) * 4294967296.0)
+                resp = bytearray(48)
+                resp[0] = 0x1C  # LI=0 VN=3 Mode=4(server)
+                resp[1] = stratum
+                struct.pack_into("!II", resp, 24, s0, f0)  # originate 回显请求发送时间
+                struct.pack_into("!II", resp, 32, s1, f1)  # receive
+                struct.pack_into("!II", resp, 40, s2, f2)  # transmit
+                srv.sendto(bytes(resp), addr)
 
-    th = threading.Thread(target=_serve, daemon=True)
-    th.start()
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        return srv, port, stop
+
+    servers = []
     try:
-        info = cs_ntp = __import__("cygo_api").ntp_query("127.0.0.1", port, timeout=1.0)
+        srv, port, stop = start_fake_ntp(2.5)
+        servers.append((srv, stop))
+
+        info = c.ntp_query("127.0.0.1", port, timeout=1.0)
         assert info["stratum"] == 2 and abs(info["offset_ms"] - 2500) < 120, info
-        api = __import__("cygo_api").CygoAPI({
-            "time_sync": "ntp", "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
+
+        # 固定源模式（auto_select=False）：行为与旧版一致
+        api = c.CygoAPI({
+            "time_sync": "ntp", "ntp_auto_select": False,
+            "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
         })
         off = api.sync_clock()
         assert api.time_source == "ntp" and abs(off - 2500) < 150, (off, api.time_source)
         assert abs(api.server_now_ms() - int((c.time.time() + 2.5) * 1000)) < 250
+
         # auto 模式：后端可用时以 /time 为准，NTP 仅交叉校验
-        api2 = __import__("cygo_api").CygoAPI({
-            "time_sync": "auto", "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
+        api2 = c.CygoAPI({
+            "time_sync": "auto", "ntp_auto_select": False,
+            "ntp_servers": [f"127.0.0.1:{port}"], "ntp_timeout": 1.0,
         })
         api2.backend_offset_ms = 0
         api2.sync_clock_backend = lambda: None  # 模拟后端不可用
         api2.sync_clock("auto")
         assert api2.time_source == "ntp" and abs(api2.clock_offset_ms - 2500) < 150
+
+        # ---- 自动选源：不可达/离群/高 RTT 源应被剔除 ----
+        srv_good2, port_good2, stop_good2 = start_fake_ntp(2.52)
+        srv_bad, port_bad, stop_bad = start_fake_ntp(30.0, stratum=1)
+        servers += [(srv_good2, stop_good2), (srv_bad, stop_bad)]
+        dead = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+
+        candidates = [f"127.0.0.1:{dead_port}", f"127.0.0.1:{port_bad}",
+                      f"127.0.0.1:{port}", f"127.0.0.1:{port_good2}"]
+        auto_cfg = {
+            "time_sync": "ntp", "ntp_auto_select": True,
+            "ntp_servers": [f"127.0.0.1:{dead_port}"], "ntp_candidates": candidates,
+            "ntp_timeout": 1.0, "ntp_pick_count": 2, "ntp_reselect_interval": 1800.0,
+            "ntp_max_rtt_ms": 1500.0, "ntp_max_offset_diff_ms": 300.0,
+        }
+        api3 = c.CygoAPI(auto_cfg)
+        off3 = api3.sync_clock("ntp")
+        inf3 = api3.ntp_info
+        assert api3.time_source == "ntp" and abs(off3 - 2500) < 150, (off3, api3.time_source)
+        assert inf3["auto"] is True and inf3["probed"] == 4 and inf3["reachable"] == 3, inf3
+        assert inf3["servers_ok"] == 2
+        assert f"127.0.0.1:{port_bad}" not in api3.ntp_selected, api3.ntp_selected
+        assert set(api3.ntp_selected) == {f"127.0.0.1:{port}", f"127.0.0.1:{port_good2}"}
+        assert api3._ntp_selected_at > 0
+
+        # 复选缓存：未到期时只复测已选源（probed=2），不再探测整个候选池
+        api3.sync_clock_ntp()
+        assert api3.ntp_info["probed"] == 2 and api3.ntp_info["reachable"] == 2
+
+        # 到期后重新全量选源
+        api3.cfg["ntp_reselect_interval"] = 0.0
+        api3.sync_clock_ntp()
+        assert api3.ntp_info["probed"] == 4
+
+        # 已选源失效时自动重新选源
+        api3.cfg["ntp_reselect_interval"] = 1800.0
+        api3.ntp_selected = [f"127.0.0.1:{dead_port}"]
+        api3._ntp_selected_at = c.time.time()
+        api3.sync_clock_ntp()
+        assert api3.ntp_info["probed"] == 4 and abs(api3.ntp_info["offset_ms"] - 2500) < 150
+
+        # 全部不可达 -> None（由上层回退后端）
+        assert c.ntp_sync([f"127.0.0.1:{dead_port}"], timeout=0.5, samples=1,
+                          auto_select=True) is None
+
+        # _select_ntp_sources：RTT 超限与偏差离群均剔除
+        fake = [
+            {"spec": "fast-good", "offset_ms": 100.0, "delay_ms": 20.0, "stratum": 2},
+            {"spec": "slow", "offset_ms": 100.0, "delay_ms": 900.0, "stratum": 1},
+            {"spec": "outlier", "offset_ms": 9000.0, "delay_ms": 10.0, "stratum": 1},
+            {"spec": "good2", "offset_ms": 110.0, "delay_ms": 30.0, "stratum": 2},
+        ]
+        sel = c._select_ntp_sources(fake, max_rtt_ms=500.0, max_offset_diff_ms=300.0, pick=3)
+        assert [x["spec"] for x in sel] == ["fast-good", "good2"], sel
     finally:
-        stop.set()
-        srv.close()
+        for srv, stop in servers:
+            stop.set()
+            srv.close()
     print("[PASS] test_ntp_sync")
 
 

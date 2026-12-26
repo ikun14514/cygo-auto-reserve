@@ -39,6 +39,7 @@ from cygo_api import (
     ERR_TEXT, normalize_cdp_url, date_key_cn, fmt_cn, op_id, parse_ms,
     parse_cities, parse_dates, filter_sessions, fetch_subscribe_auth,
     save_credential, load_credential, CREDENTIAL_FILE, app_data_dir,
+    NTP_CANDIDATE_POOL,
 )
 from captcha_solver import TencentCaptchaSolver, SakuraRelay, solve_via_cdp
 
@@ -66,9 +67,15 @@ DEFAULT_CONFIG = {
     "lead_ms": 0,                    # 开抢提前触发量（毫秒）
     "time_offset": 0.0,              # 手动时间偏移（秒），叠加在自动校时之上
     "time_sync": "auto",             # auto（后端为准+NTP交叉校验）/ backend / ntp
-    "ntp_servers": ["ntp.aliyun.com", "ntp.tencent.com", "time.cloudflare.com", "pool.ntp.org"],
+    "ntp_auto_select": True,         # 自动探测选源（跳过不可达/高延迟/离群源；适合境内 Cloudflare 不可达场景）
+    "ntp_servers": ["ntp.aliyun.com", "ntp.tencent.com", "time.cloudflare.com", "pool.ntp.org"],  # 静态源；auto_select 时作为首选候选
+    "ntp_candidates": list(NTP_CANDIDATE_POOL),  # 自动选源候选池（境内源优先，实际用哪些由探测决定）
     "ntp_timeout": 1.5,              # 单个 NTP 请求超时（秒）
     "ntp_check_interval": 600.0,     # auto 模式下 NTP 交叉校验间隔（秒）
+    "ntp_reselect_interval": 1800.0, # 自动选源结果复用时长（秒，到期或已选源失效后重新探测）
+    "ntp_max_rtt_ms": 1500.0,        # 自动选源：RTT 超过此值的源不采用
+    "ntp_max_offset_diff_ms": 300.0, # 自动选源：偏差离中位数超过此值的离群源剔除
+    "ntp_pick_count": 3,             # 自动选源：最终保留的源数量（偏差取中位数）
     "idle_sync_sec": 600.0,          # 距开抢 >1h 时等待期后台校时基础间隔（秒，±15% 抖动）
     "wait_sync_sec": 120.0,          # 距开抢 5~60min 时后台校时基础间隔（秒）
     "near_sync_sec": 30.0,           # 距开抢 <5min 时后台校时基础间隔（秒）
@@ -389,7 +396,7 @@ def wizard_loop_params(cfg: dict):
     cfg["time_offset"] = ask_float("手动时间偏移 time_offset（秒，在自动校时基础上叠加）", cfg.get("time_offset", 0.0), -30.0)
     ts_choices = [
         Choice("auto - 小程序后端 /time 为准（RTT 中点校正）+ NTP 交叉校验；后端不可用时自动用 NTP", data="auto"),
-        Choice("ntp - 优先公共 NTP（阿里/腾讯/Cloudflare/pool，UDP 123），失败回退后端", data="ntp"),
+        Choice("ntp - 自动探测并选择可用公共 NTP（境内源优先，UDP 123；Cloudflare 等不可达源自动跳过），失败回退后端", data="ntp"),
         Choice("backend - 仅使用小程序后端 /api/open/v1/time", data="backend"),
     ]
     ts_keys = [c.data for c in ts_choices]
