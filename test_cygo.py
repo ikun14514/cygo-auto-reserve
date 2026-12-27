@@ -246,6 +246,14 @@ def test_state_machine():
     res = h5.try_reserve({"id": "224", "activity_id": "1"}, "req_risk_2", time.time() + 30)
     assert res == "stop" and h5._stop is True
 
+    # F. 40914 本活动已报名过（如成功后误重启任务）-> 视为已达成并立即停止，不再循环刷请求
+    h6 = m.CygoHunter(dict(cfg), dry_run=False)
+    api6 = MockAPI()
+    api6.responses = [{"code": 40914, "msg": "本活动报名后不可再约，您已报名过一次"}]
+    h6.api = api6
+    h6.burst(time.time() + 5, [{"id": "224", "activity_id": "1"}])
+    assert h6.success_count == 1 and h6._stop is True and len(api6.sent) == 1, (h6.success_count, h6._stop, api6.sent)
+
     print("[PASS] test_state_machine")
 
 

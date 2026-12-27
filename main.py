@@ -767,6 +767,14 @@ class CygoHunter:
         if code == 40903:
             logger.success(f"场次 #{sid} 提示已报名（40903，视为已达成）：{msg}")
             self.success_count += 1
+            self.risk_guard.note_success()
+            return "next"
+        if code == 40914:
+            # 本活动报名后不可再约（跨场次限约）：说明账号已有本活动预约，直接按已达成并停止重试
+            logger.success(f"场次 #{sid} 提示本活动已报名过（40914，视为已达成，停止重试）：{msg}")
+            self.success_count += 1
+            self.risk_guard.note_success()
+            self._stop = True
             return "next"
         if code in (40907, 40911, 40916):
             logger.error(f"不可继续错误（{code} {msg}）：请在小程序内检查实名/限约次数/协议状态。已停止该任务。")
