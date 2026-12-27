@@ -713,6 +713,68 @@ def filter_sessions(sessions: list[dict], venue_ids: list[str] | None = None,
     return out
 
 
+# ---------------- 推送通知（Server酱 Max / SCMax） ----------------
+SCMAX_SENDKEY_RE = re.compile(r"^scx-(\d+)-")
+
+
+def is_scmax_sendkey(value: str) -> bool:
+    """判断字符串是否像 Server酱 Max SendKey（scx-<uid>-<token>）。"""
+    return bool(SCMAX_SENDKEY_RE.match(str(value or "").strip()))
+
+
+def scmax_send(sendkey: str, title: str, desp: str = "", short: str = "",
+               tags: list[str] | str | None = None, noip: bool | None = None,
+               timeout: float = 10.0) -> dict:
+    """
+    Server酱 Max（SCMax）新版推送接口 POST https://<uid>.max.ft07.com/v1/send：
+      - SendKey 格式 scx-<uid>-<24位base62>，从其中解析 <uid> 拼专属域名；
+      - 鉴权用 Authorization: Bearer <SendKey>（绝不把 key 放进 URL / 日志）；
+      - title 必填（>100 字服务端截断），desp 支持 Markdown（≤32KB），tags 最多 10 个；
+      - 成功返回 {pushid, message_id}；失败抛 RuntimeError（附 HTTP 状态 / Retry-After / X-Request-ID，不含 key）。
+    文档：https://doc.max.ft07.com/api/send.md
+    """
+    key = str(sendkey or "").strip()
+    m = SCMAX_SENDKEY_RE.match(key)
+    if not m or len(key) <= m.end():
+        raise ValueError("Server酱 Max SendKey 格式应为 scx-<uid>-<token>")
+    url = f"https://{m.group(1)}.max.ft07.com/v1/send"
+    body: dict = {"title": str(title or "").strip()[:100] or "cygo 通知"}
+    if desp:
+        body["desp"] = str(desp)[:32000]
+    if short:
+        body["short"] = str(short)[:200]
+    if tags:
+        body["tags"] = list(tags) if isinstance(tags, (list, tuple)) else [str(tags)]
+    if noip is not None:
+        body["noip"] = bool(noip)
+    try:
+        r = requests.post(url, json=body, timeout=timeout,
+                          headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+    except Exception as e:
+        raise RuntimeError(f"SCMax 请求异常：{type(e).__name__}: {e}") from None
+    try:
+        data = r.json() if r.content else {}
+    except Exception:
+        data = {}
+    if r.status_code == 200 and isinstance(data, dict) and (data.get("pushid") or data.get("message_id")):
+        return data
+    detail = ""
+    if isinstance(data, dict):
+        detail = str(data.get("error") or data.get("code") or data.get("message") or "")
+    if not detail:
+        detail = (r.text or "")[:200].replace("\n", " ").strip()
+    msg = f"SCMax HTTP {r.status_code}"
+    if detail:
+        msg += f" {detail}"
+    retry = r.headers.get("Retry-After")
+    if retry:
+        msg += f"（Retry-After={retry}s）"
+    req_id = r.headers.get("X-Request-ID")
+    if req_id:
+        msg += f" X-Request-ID={req_id}"
+    raise RuntimeError(msg)
+
+
 # ---------------- NTP 校时（SNTP，纯标准库 UDP/123） ----------------
 NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 到 1970-01-01 的秒数
 DEFAULT_NTP_SERVERS = [

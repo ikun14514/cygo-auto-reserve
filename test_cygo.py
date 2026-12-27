@@ -764,6 +764,96 @@ def test_banner_art():
     print("[PASS] test_banner_art")
 
 
+def test_push_scmax():
+    import os as _os
+
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+        headers = {"X-Request-ID": "rid-1"}
+        content = b'{"pushid":"401","message_id":"401"}'
+        text = '{"pushid":"401","message_id":"401"}'
+
+        def json(self):
+            return {"pushid": "401", "message_id": "401"}
+
+    def fake_post(url, **kw):
+        calls.append((url, kw))
+        return FakeResp()
+
+    orig_post = c.requests.post
+    orig_env = _os.environ.pop("SERVERCHAN_SENDKEY", None)
+    key = "scx-12345-" + "Ab3" * 8
+    try:
+        c.requests.post = fake_post
+        d = c.scmax_send(key, "预约成功 #1", "活动：测试\n场次：18:00", tags=["cygo"])
+        assert d["pushid"] == "401"
+        url, kw = calls[-1]
+        assert url == "https://12345.max.ft07.com/v1/send", url
+        assert kw["headers"]["Authorization"] == f"Bearer {key}"
+        assert kw["json"]["title"] == "预约成功 #1"
+        assert "活动：测试" in kw["json"]["desp"] and kw["json"]["tags"] == ["cygo"]
+
+        # 非法 SendKey
+        try:
+            c.scmax_send("not-a-key", "t")
+            assert False, "should raise ValueError"
+        except ValueError:
+            pass
+
+        # 429 错误信息：带 Retry-After / X-Request-ID，且绝不包含 SendKey
+        class RateLimited:
+            status_code = 429
+            headers = {"Retry-After": "60", "X-Request-ID": "abc123"}
+            content = b'{"error":"rate_limited"}'
+            text = '{"error":"rate_limited"}'
+
+            def json(self):
+                return {"error": "rate_limited"}
+
+        c.requests.post = lambda url, **kw: RateLimited()
+        try:
+            c.scmax_send(key, "t")
+            assert False, "should raise RuntimeError"
+        except RuntimeError as e:
+            s = str(e)
+            assert "429" in s and "Retry-After=60" in s and "X-Request-ID=abc123" in s, s
+            assert key not in s and "Ab3Ab3" not in s, s
+
+        # _notify 路由：push_scmax_key 走 SCMax；push_webhook 里填 scx- 也走 SCMax；普通 URL 仍走旧 Webhook
+        c.requests.post = fake_post
+        cfg = dict(m.DEFAULT_CONFIG)
+        cfg["push_scmax_key"] = key
+        cfg["push_webhook"] = ""
+        h = m.CygoHunter(cfg, dry_run=True)
+        calls.clear()
+        h._notify("预约成功 #2\n活动：A\n场次：B")
+        assert calls[-1][0] == "https://12345.max.ft07.com/v1/send"
+        assert calls[-1][1]["json"]["title"] == "预约成功 #2"
+        assert "活动：A" in calls[-1][1]["json"]["desp"]
+
+        cfg2 = dict(m.DEFAULT_CONFIG)
+        cfg2["push_webhook"] = key
+        h2 = m.CygoHunter(cfg2, dry_run=True)
+        calls.clear()
+        h2._notify("标题X\n正文")
+        assert calls[-1][0] == "https://12345.max.ft07.com/v1/send"
+
+        cfg3 = dict(m.DEFAULT_CONFIG)
+        cfg3["push_webhook"] = "https://example.com/hook"
+        h3 = m.CygoHunter(cfg3, dry_run=True)
+        calls.clear()
+        h3._notify("标题Y\n正文")
+        assert calls[-1][0] == "https://example.com/hook"
+        assert calls[-1][1]["json"] == {"msgtype": "text", "text": {"content": "标题Y\n正文"}}
+    finally:
+        c.requests.post = orig_post
+        if orig_env is not None:
+            _os.environ["SERVERCHAN_SENDKEY"] = orig_env
+    print("[PASS] test_push_scmax")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_wizard_and_loop()
@@ -772,5 +862,6 @@ if __name__ == "__main__":
     test_captcha_solver()
     test_ntp_sync()
     test_request_pacing()
+    test_push_scmax()
     test_banner_art()
     print("ALL TESTS PASSED")

@@ -107,6 +107,15 @@ python main.py --run --config task.json --dry-run  # 干跑验证配置
 | `captcha_min_confidence` | `0.55` | 缺口识别最低置信度，低于此值不提交 |
 | `captcha_relay_timeout` / `captcha_relay_port` | `180` / `0` | `relay` 扫码协同等待超时与本地端口（0 自动分配） |
 | `subscribe_mode` | `skip` | `auto_cdp` 通过小程序弹微信原生订阅授权框；`skip` 跳过 |
+| `push_webhook` / `push_scmax_key` | 空 | 预约成功推送：企业微信 Webhook URL 或 Server酱 Max SendKey（`scx-...`）；也支持环境变量 `SERVERCHAN_SENDKEY`（优先） |
+
+### 成功推送（Server酱 Max）
+
+预约成功时触发 `_notify()`：
+
+- **Server酱 Max（推荐）**：在「实用工具 → 设置成功推送」粘贴 SendKey（`scx-<uid>-<24位base62>`），或设置环境变量 `SERVERCHAN_SENDKEY`（优先级更高）。程序从 SendKey 解析 `<uid>`，调用 `POST https://<uid>.max.ft07.com/v1/send`（`Authorization: Bearer <SendKey>`；首行作 `title`、其余行作 `desp` Markdown、`tags: ["cygo"]`），10s 超时；失败只记录 HTTP 状态 / `Retry-After` / `X-Request-ID`，不会打印或记录 SendKey。文档：<https://doc.max.ft07.com/api/send.md>
+- **企业微信/自定义 Webhook**：`push_webhook` 填 URL 时继续 POST `{"msgtype":"text","text":{"content":"..."}}`。
+- 两者可同时配置、互不影响；推送失败不会中断抢购主流程。
 
 ## 人机验证（滑块 / 文字点选 / 图标点选）
 

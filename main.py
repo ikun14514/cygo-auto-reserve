@@ -39,7 +39,7 @@ from cygo_api import (
     ERR_TEXT, normalize_cdp_url, date_key_cn, fmt_cn, op_id, parse_ms,
     parse_cities, parse_dates, filter_sessions, fetch_subscribe_auth,
     save_credential, load_credential, CREDENTIAL_FILE, app_data_dir,
-    NTP_CANDIDATE_POOL,
+    NTP_CANDIDATE_POOL, scmax_send, is_scmax_sendkey,
 )
 from captcha_solver import TencentCaptchaSolver, SakuraRelay, solve_via_cdp
 
@@ -98,6 +98,7 @@ DEFAULT_CONFIG = {
     "captcha_relay_port": 0,
     "subscribe_mode": "skip",        # auto_cdp（小程序弹窗授权）/ skip
     "push_webhook": "",
+    "push_scmax_key": "",          # Server酱 Max SendKey（scx-...，也可用环境变量 SERVERCHAN_SENDKEY）
 }
 
 MODE_LABELS = {
@@ -780,13 +781,25 @@ class CygoHunter:
         return "retry_new"
 
     def _notify(self, text: str):
-        url = self.cfg.get("push_webhook")
-        if not url:
-            return
-        try:
-            requests.post(url, json={"msgtype": "text", "text": {"content": text}}, timeout=5)
-        except Exception as e:
-            logger.warning(f"推送通知失败：{e}")
+        lines = [ln.rstrip() for ln in str(text or "").strip().splitlines()]
+        title = (lines[0].strip() if lines else "") or "cygo 通知"
+        desp = "\n".join(lines[1:]).strip()
+        # Server酱 Max：环境变量 SERVERCHAN_SENDKEY 优先，其次 push_scmax_key；也兼容把 scx-... 直接填在 push_webhook
+        scmax_key = (os.environ.get("SERVERCHAN_SENDKEY") or self.cfg.get("push_scmax_key") or "").strip()
+        webhook = str(self.cfg.get("push_webhook") or "").strip()
+        if not scmax_key and is_scmax_sendkey(webhook):
+            scmax_key, webhook = webhook, ""
+        if scmax_key:
+            try:
+                data = scmax_send(scmax_key, title, desp, tags=["cygo"])
+                logger.info(f"Server酱 Max 推送已受理：pushid={data.get('pushid') or data.get('message_id') or ''}")
+            except Exception as e:
+                logger.warning(f"Server酱 Max 推送失败：{e}")
+        if webhook:
+            try:
+                requests.post(webhook, json={"msgtype": "text", "text": {"content": text}}, timeout=5)
+            except Exception as e:
+                logger.warning(f"推送通知失败：{e}")
 
     # ---- 模式循环 ----
     def _lookup_open_time(self, t: dict) -> int:
@@ -1104,7 +1117,7 @@ def tools_menu(api: CygoAPI):
             Choice("从微信开发者工具重新读取登录会话", data="relogin"),
             Choice("手动设置时间偏移 time_offset", data="offset"),
             Choice("查看我的预约列表", data="my_res"),
-            Choice("设置成功推送 Webhook（企业微信/自定义）", data="webhook"),
+            Choice("设置成功推送（企业微信 Webhook URL / Server酱 Max SendKey scx-...）", data="webhook"),
             Choice("恢复初始设置（删除 task.json）", data="reset"),
             Choice("返回", data="back"),
         ])
@@ -1138,8 +1151,15 @@ def tools_menu(api: CygoAPI):
             except Exception as e:
                 logger.error(str(e))
         elif sel == "webhook":
-            u = PB.input_prompt("Webhook URL（留空关闭）", api.cfg.get("push_webhook", ""))
-            api.cfg["push_webhook"] = u.strip()
+            cur = api.cfg.get("push_scmax_key") or api.cfg.get("push_webhook", "")
+            u = PB.input_prompt("推送地址：企业微信 Webhook URL 或 Server酱 Max SendKey（scx-...）；留空关闭", cur)
+            u = u.strip()
+            if is_scmax_sendkey(u):
+                api.cfg["push_scmax_key"] = u
+                api.cfg["push_webhook"] = ""
+            else:
+                api.cfg["push_webhook"] = u
+                api.cfg["push_scmax_key"] = ""
             logger.success("推送配置已更新（保存配置后生效）")
         elif sel == "reset":
             if PB.confirm_prompt("确定要删除本地 task.json 与缓存吗？此操作不可恢复", False):
@@ -1234,7 +1254,7 @@ def main():
                 login_menu(api)
                 if old:
                     save_task({**old, **{k: api.cfg.get(k, old.get(k))
-                                         for k in ("time_offset", "push_webhook", "cdp_url",
+                                         for k in ("time_offset", "push_webhook", "push_scmax_key", "cdp_url",
                                                    "login_method", "credential_file")}})
             except (CancelledError, KeyboardInterrupt):
                 pass
@@ -1245,7 +1265,7 @@ def main():
                 tools_menu(api)
                 if old:
                     save_task({**old, **{k: api.cfg.get(k, old.get(k))
-                                         for k in ("time_offset", "push_webhook", "cdp_url",
+                                         for k in ("time_offset", "push_webhook", "push_scmax_key", "cdp_url",
                                                    "login_method", "credential_file")}})
             except (CancelledError, KeyboardInterrupt):
                 pass
